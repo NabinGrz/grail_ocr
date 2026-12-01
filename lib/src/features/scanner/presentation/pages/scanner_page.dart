@@ -1,12 +1,9 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
-import '../../data/vision/frame_preprocessor.dart';
 import '../../domain/entities/scan_mode.dart';
 import '../../domain/entities/scanner_failure.dart';
 import '../../domain/entities/scanner_guide_geometry.dart';
@@ -27,6 +24,8 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
   CameraController? _controller;
   bool _isInitializingCamera = false;
   Size _previewViewportSize = const Size(390, 844);
+  Offset? _focusRingOffset;
+  Timer? _focusRingTimer;
 
   @override
   void initState() {
@@ -37,6 +36,7 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _focusRingTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_disposeCamera());
     super.dispose();
@@ -82,11 +82,8 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
 
       final controller = CameraController(
         backCamera,
-        ResolutionPreset.high,
+        ResolutionPreset.veryHigh,
         enableAudio: false,
-        imageFormatGroup: Platform.isIOS
-            ? ImageFormatGroup.bgra8888
-            : ImageFormatGroup.yuv420,
       );
 
       await controller.initialize();
@@ -107,8 +104,6 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
       _controller = controller;
       cubit.setFlashEnabled(false);
       cubit.setCameraReady(true);
-
-      await controller.startImageStream(_onCameraImage);
     } catch (error) {
       if (mounted) {
         cubit.reportFailure(
@@ -143,80 +138,84 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
       context.read<ScannerCubit>().setCameraReady(false);
     }
     if (controller != null) {
-      if (controller.value.isStreamingImages) {
-        await controller.stopImageStream();
-      }
       await controller.dispose();
     }
   }
 
-  void _onCameraImage(CameraImage image) {
-    if (!mounted) {
-      return;
-    }
+  Future<void> _onTapToFocus(TapUpDetails details) async {
     final controller = _controller;
     if (controller == null || !controller.value.isInitialized) {
       return;
     }
-
     final cubit = context.read<ScannerCubit>();
-    final state = cubit.state;
+    if (cubit.state.isLocked || cubit.state.isCapturing) {
+      return;
+    }
 
-    unawaited(
-      cubit.processCameraFrame(
-        () => _buildRawFrameInput(
-          image: image,
-          sensorOrientation: controller.description.sensorOrientation,
-          viewportSize: _previewViewportSize,
-          mode: state.mode,
-        ),
-      ),
+    final guide = ScannerGuideGeometry.computeGuideRect(
+      _previewViewportSize,
+      cubit.state.mode,
     );
+    if (!guide.contains(details.localPosition)) {
+      return;
+    }
+
+    final normalized = Offset(
+      (details.localPosition.dx / _previewViewportSize.width).clamp(0.0, 1.0),
+      (details.localPosition.dy / _previewViewportSize.height).clamp(0.0, 1.0),
+    );
+
+    setState(() {
+      _focusRingOffset = details.localPosition;
+    });
+    _focusRingTimer?.cancel();
+    _focusRingTimer = Timer(const Duration(milliseconds: 700), () {
+      if (mounted) {
+        setState(() {
+          _focusRingOffset = null;
+        });
+      }
+    });
+
+    try {
+      await controller.setFocusPoint(normalized);
+      await controller.setExposurePoint(normalized);
+    } catch (_) {
+      // Some camera HALs throw on unsupported point metering; ignore cleanly.
+    }
   }
 
-  RawFrameInput _buildRawFrameInput({
-    required CameraImage image,
-    required int sensorOrientation,
-    required Size viewportSize,
-    required ScanMode mode,
-  }) {
-    final guide = ScannerGuideGeometry.computeNormalizedGuideRect(
-      viewportSize,
-      mode,
-    );
+  Future<void> _onCapturePressed() async {
+    final controller = _controller;
+    final cubit = context.read<ScannerCubit>();
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        !cubit.state.isCameraReady ||
+        cubit.state.isCapturing) {
+      return;
+    }
 
-    final format = switch (image.format.group) {
-      ImageFormatGroup.bgra8888 => RawImageFormat.bgra8888,
-      ImageFormatGroup.nv21 => RawImageFormat.nv21,
-      ImageFormatGroup.yuv420 => RawImageFormat.yuv420,
-      ImageFormatGroup.jpeg => RawImageFormat.jpeg,
-      _ => throw ScannerFailure(
-          kind: ScannerFailureKind.camera,
-          message: 'Unsupported camera image format: ${image.format.group}',
-        ),
-    };
-
-    return RawFrameInput(
-      planes: image.planes
-          .map((p) => Uint8List.fromList(p.bytes))
-          .toList(growable: false),
-      bytesPerRow: image.planes.map((p) => p.bytesPerRow).toList(growable: false),
-      bytesPerPixel:
-          image.planes.map((p) => p.bytesPerPixel).toList(growable: false),
-      width: image.width,
-      height: image.height,
-      format: format,
-      sensorOrientation: sensorOrientation,
-      previewAspectRatio: viewportSize.width / viewportSize.height,
-      normalizedGuide: NormalizedRect(
-        left: guide.left,
-        top: guide.top,
-        width: guide.width,
-        height: guide.height,
-      ),
-      mode: mode,
-      captureDebugSnapshot: false,
-    );
+    try {
+      final photo = await controller.takePicture();
+      if (!mounted) {
+        return;
+      }
+      await cubit.captureAndExtract(
+        photoPath: photo.path,
+        viewportSize: _previewViewportSize,
+        sensorOrientation: controller.description.sensorOrientation,
+      );
+    } catch (error) {
+      if (mounted) {
+        cubit.reportFailure(
+          ScannerFailure(
+            kind: ScannerFailureKind.camera,
+            message: 'Failed to capture photo: $error',
+            cause: error,
+          ),
+        );
+      }
+    }
   }
 
   Future<void> _toggleFlash() async {
@@ -272,21 +271,25 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
                   if (controller != null &&
                       controller.value.isInitialized &&
                       state.isCameraReady)
-                    ClipRect(
-                      child: FittedBox(
-                        fit: BoxFit.cover,
-                        child: SizedBox(
-                          width: (controller.description.sensorOrientation % 180 == 90)
-                              ? (controller.value.previewSize?.height ??
-                                  constraints.maxWidth)
-                              : (controller.value.previewSize?.width ??
-                                  constraints.maxWidth),
-                          height: (controller.description.sensorOrientation % 180 == 90)
-                              ? (controller.value.previewSize?.width ??
-                                  constraints.maxHeight)
-                              : (controller.value.previewSize?.height ??
-                                  constraints.maxHeight),
-                          child: CameraPreview(controller),
+                    GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTapUp: _onTapToFocus,
+                      child: ClipRect(
+                        child: FittedBox(
+                          fit: BoxFit.cover,
+                          child: SizedBox(
+                            width: (controller.description.sensorOrientation % 180 == 90)
+                                ? (controller.value.previewSize?.height ??
+                                    constraints.maxWidth)
+                                : (controller.value.previewSize?.width ??
+                                    constraints.maxWidth),
+                            height: (controller.description.sensorOrientation % 180 == 90)
+                                ? (controller.value.previewSize?.width ??
+                                    constraints.maxHeight)
+                                : (controller.value.previewSize?.height ??
+                                    constraints.maxHeight),
+                            child: CameraPreview(controller),
+                          ),
                         ),
                       ),
                     )
@@ -294,10 +297,30 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
                     const Center(
                       child: CircularProgressIndicator(color: Colors.amberAccent),
                     ),
-                  ViewfinderOverlay(
-                    mode: state.mode,
-                    isLocked: state.isLocked,
+                  IgnorePointer(
+                    child: ViewfinderOverlay(
+                      mode: state.mode,
+                      isLocked: state.isLocked,
+                    ),
                   ),
+                  if (_focusRingOffset != null)
+                    Positioned(
+                      left: _focusRingOffset!.dx - 24,
+                      top: _focusRingOffset!.dy - 24,
+                      child: IgnorePointer(
+                        child: Container(
+                          width: 48,
+                          height: 48,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: Colors.amberAccent,
+                              width: 2,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   SafeArea(
                     child: Column(
                       children: [
@@ -366,7 +389,6 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
                             ),
                             child: DebugMetricsOverlay(
                               metrics: state.debugMetrics,
-                              consensusReason: state.consensusReason,
                               hasDebugSnapshots: state.hasDebugSnapshots,
                               savedDebugRoisPath: state.savedDebugRoisPath,
                               onSaveDebugRois: cubit.saveDebugRois,
@@ -375,16 +397,33 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
                       ],
                     ),
                   ),
-                  if (state.lockedData != null)
+                  if (!state.isLocked)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 24,
+                      child: SafeArea(
+                        top: false,
+                        child: Center(
+                          child: _CaptureShutterButton(
+                            isEnabled: state.isCameraReady && !state.isCapturing,
+                            isCapturing: state.isCapturing,
+                            onPressed: _onCapturePressed,
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (state.capturedData != null)
                     Positioned(
                       left: 0,
                       right: 0,
                       bottom: 0,
                       child: MatchConfirmationSheet(
-                        data: state.lockedData!,
+                        data: state.capturedData!,
                         selectedFinish: state.selectedFinish,
                         onSelectFinish: cubit.selectFinish,
-                        onScanNext: cubit.resumeScanning,
+                        onRetake: cubit.retakeCapture,
+                        onConfirm: cubit.confirmCapture,
                       ),
                     ),
                 ],
@@ -392,6 +431,50 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
             },
           );
         },
+      ),
+    );
+  }
+}
+
+class _CaptureShutterButton extends StatelessWidget {
+  const _CaptureShutterButton({
+    required this.isEnabled,
+    required this.isCapturing,
+    required this.onPressed,
+  });
+
+  final bool isEnabled;
+  final bool isCapturing;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return FilledButton.icon(
+      onPressed: isEnabled ? onPressed : null,
+      style: FilledButton.styleFrom(
+        backgroundColor: Colors.amberAccent,
+        foregroundColor: Colors.black,
+        disabledBackgroundColor: Colors.white24,
+        disabledForegroundColor: Colors.white70,
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 14),
+        shape: const StadiumBorder(),
+      ),
+      icon: isCapturing
+          ? const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(
+                strokeWidth: 2.2,
+                color: Colors.white,
+              ),
+            )
+          : const Icon(Icons.camera_alt_rounded, size: 22),
+      label: Text(
+        isCapturing ? 'Extracting...' : 'Capture',
+        style: const TextStyle(
+          fontSize: 15,
+          fontWeight: FontWeight.w700,
+        ),
       ),
     );
   }
@@ -454,13 +537,16 @@ class _TopControlBar extends StatelessWidget {
             ),
             onPressed: onToggleFlash,
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 6),
           IconButton(
             tooltip: 'Toggle Debug Overlay',
-            style: IconButton.styleFrom(backgroundColor: Colors.black54),
+            style: IconButton.styleFrom(
+              backgroundColor:
+                  showDebugOverlay ? Colors.cyanAccent : Colors.black54,
+            ),
             icon: Icon(
-              Icons.bug_report_outlined,
-              color: showDebugOverlay ? Colors.cyanAccent : Colors.white,
+              Icons.bug_report,
+              color: showDebugOverlay ? Colors.black : Colors.white,
             ),
             onPressed: onToggleDebug,
           ),

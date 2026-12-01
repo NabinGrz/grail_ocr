@@ -6,14 +6,12 @@ class DebugMetricsOverlay extends StatelessWidget {
   const DebugMetricsOverlay({
     super.key,
     required this.metrics,
-    required this.consensusReason,
     required this.onSaveDebugRois,
-    this.hasDebugSnapshots = true,
+    this.hasDebugSnapshots = false,
     this.savedDebugRoisPath,
   });
 
   final ScannerDebugMetrics metrics;
-  final String consensusReason;
   final VoidCallback onSaveDebugRois;
   final bool hasDebugSnapshots;
   final String? savedDebugRoisPath;
@@ -24,14 +22,10 @@ class DebugMetricsOverlay extends StatelessWidget {
         .map((e) => '${e.key}: "${e.value.replaceAll('\n', ' ').trim()}"')
         .join('\n');
 
-    final voteSummary = metrics.fieldVotes
-        .map((v) => '${v.label}: ${v.bestValue ?? "?"} (${v.votes}/${v.windowSize})')
-        .join(' | ');
-
-    final gateLabel = metrics.rejectedByBlurGate
-        ? 'REJECTED: BLUR'
-        : metrics.rejectedByGlareGate
-            ? 'REJECTED: GLARE'
+    final qualityLabel = metrics.isBlurry
+        ? 'BLUR WARN'
+        : metrics.hasGlare
+            ? 'GLARE WARN'
             : 'OK';
 
     return Container(
@@ -41,7 +35,7 @@ class DebugMetricsOverlay extends StatelessWidget {
         color: Colors.black.withValues(alpha: 0.80),
         borderRadius: BorderRadius.circular(10),
         border: Border.all(
-          color: (metrics.rejectedByBlurGate || metrics.rejectedByGlareGate)
+          color: (metrics.isBlurry || metrics.hasGlare)
               ? Colors.orangeAccent
               : Colors.white24,
         ),
@@ -61,11 +55,10 @@ class DebugMetricsOverlay extends StatelessWidget {
               children: [
                 Expanded(
                   child: Text(
-                    '[$gateLabel] Sharp: ${metrics.sharpnessScore.toStringAsFixed(1)} | '
+                    '[$qualityLabel] Sharp: ${metrics.sharpnessScore.toStringAsFixed(1)} | '
                     'Glare: ${(metrics.glareRatio * 100).toStringAsFixed(1)}%',
                     style: TextStyle(
-                      color: (metrics.rejectedByBlurGate ||
-                              metrics.rejectedByGlareGate)
+                      color: (metrics.isBlurry || metrics.hasGlare)
                           ? Colors.orangeAccent
                           : Colors.greenAccent,
                       fontWeight: FontWeight.w700,
@@ -73,7 +66,7 @@ class DebugMetricsOverlay extends StatelessWidget {
                   ),
                 ),
                 TextButton.icon(
-                  onPressed: onSaveDebugRois,
+                  onPressed: hasDebugSnapshots ? onSaveDebugRois : null,
                   style: TextButton.styleFrom(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 8,
@@ -93,17 +86,14 @@ class DebugMetricsOverlay extends StatelessWidget {
             ),
             Text(
               'Timing: prep ${metrics.prepMs}ms | ocr ${metrics.ocrMs}ms '
-              '(${metrics.ocrPasses}p) | total ${metrics.latencyMs}ms',
+              '(${metrics.ocrPasses}p) | total ${metrics.totalMs}ms'
+              '${metrics.activeBottomPass != null ? " | pass: ${metrics.activeBottomPass}" : ""}',
             ),
             Text(
               'Parsed: name=${metrics.parsedName ?? "?"} | #=${metrics.parsedNumber ?? "?"}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
-            if (metrics.activeBottomPass != null)
-              Text('Bottom pass: ${metrics.activeBottomPass}'),
-            if (voteSummary.isNotEmpty) Text('Votes: $voteSummary'),
-            if (consensusReason.isNotEmpty) Text('Status: $consensusReason'),
             if (metrics.detectedBarcodes.isNotEmpty)
               Text('Barcode: ${metrics.detectedBarcodes.join(", ")}'),
             if (roiSummary.isNotEmpty) ...[

@@ -1,6 +1,5 @@
-import 'dart:typed_data';
-
 import '../../data/vision/frame_preprocessor.dart';
+import '../entities/extracted_card_data.dart';
 import '../entities/ocr_text_block.dart';
 import '../entities/parsed_ocr_data.dart';
 import '../entities/scan_mode.dart';
@@ -10,66 +9,30 @@ import '../parsers/slab_label_parser.dart';
 import '../parsers/top_strip_parser.dart';
 import '../services/on_device_vision_engine.dart';
 
-class FrameExtractionResult {
-  const FrameExtractionResult({
+class CaptureDebugSource {
+  const CaptureDebugSource({
     required this.mode,
-    required this.sharpnessScore,
-    required this.glareRatio,
-    this.cardName,
-    this.collectorNumber,
-    this.setCode,
-    this.regulationMark,
-    this.hp,
-    this.grader,
-    this.grade,
-    this.certNumber,
-    this.certFromBarcode = false,
-    this.releaseYear,
-    this.setLine,
-    this.rawLines = const [],
-    this.croppedCard,
+    required this.croppedCard,
+    this.topStrip,
+    this.roiTriPass,
   });
 
   final ScanMode mode;
-  final double sharpnessScore;
-  final double glareRatio;
-  final String? cardName;
-  final String? collectorNumber;
-  final String? setCode;
-  final String? regulationMark;
-  final int? hp;
-  final String? grader;
-  final String? grade;
-  final String? certNumber;
-  final bool certFromBarcode;
-  final int? releaseYear;
-  final String? setLine;
-  final List<String> rawLines;
-  final CroppedCardSnapshot? croppedCard;
+  final CroppedCardSnapshot croppedCard;
+  final VisionImagePayload? topStrip;
+  final TriPassPayload? roiTriPass;
 }
 
-class DebugFrameArtifacts {
-  const DebugFrameArtifacts({
-    required this.croppedCard,
-    required this.roiPngs,
-  });
-
-  final CroppedCardSnapshot? croppedCard;
-  final Map<String, Uint8List> roiPngs;
-}
-
-class PipelineFrameOutcome {
-  const PipelineFrameOutcome({
-    required this.extractionResult,
+class CapturePipelineOutcome {
+  const CapturePipelineOutcome({
+    required this.extractedData,
     required this.debugMetrics,
-    this.nonBlockingHint,
-    this.debugArtifacts,
+    required this.debugSource,
   });
 
-  final FrameExtractionResult? extractionResult;
+  final ExtractedCardData extractedData;
   final ScannerDebugMetrics debugMetrics;
-  final String? nonBlockingHint;
-  final DebugFrameArtifacts? debugArtifacts;
+  final CaptureDebugSource debugSource;
 }
 
 class CardScanPipeline {
@@ -81,69 +44,31 @@ class CardScanPipeline {
   final FramePreprocessor _preprocessor;
   final OnDeviceVisionEngine _visionEngine;
 
-  Future<PipelineFrameOutcome> processFrame(RawFrameInput input) async {
+  Future<CapturePipelineOutcome> processCapturedPhoto(
+    CapturedPhotoInput input,
+  ) async {
     final totalWatch = Stopwatch()..start();
     final prepWatch = Stopwatch()..start();
-    final preprocessed = await _preprocessor.process(input);
+    final preprocessed = await _preprocessor.preprocessCapturedPhoto(input);
     prepWatch.stop();
     final prepMs = prepWatch.elapsedMilliseconds;
 
-    if (preprocessed.isBlurry) {
-      totalWatch.stop();
-      return PipelineFrameOutcome(
-        extractionResult: null,
-        debugMetrics: ScannerDebugMetrics(
-          sharpnessScore: preprocessed.sharpnessScore,
-          glareRatio: preprocessed.glareRatio,
-          rejectedByBlurGate: true,
-          prepMs: prepMs,
-          ocrMs: 0,
-          ocrPasses: 0,
-          latencyMs: totalWatch.elapsedMilliseconds,
-          statusNote:
-              'REJECTED: BLUR (${preprocessed.sharpnessScore.toStringAsFixed(1)} < ${input.sharpnessThreshold})',
-        ),
-      );
-    }
-
-    if (preprocessed.isGlared) {
-      totalWatch.stop();
-      return PipelineFrameOutcome(
-        extractionResult: null,
-        nonBlockingHint: 'Tilt card slightly to reduce glare',
-        debugMetrics: ScannerDebugMetrics(
-          sharpnessScore: preprocessed.sharpnessScore,
-          glareRatio: preprocessed.glareRatio,
-          rejectedByGlareGate: true,
-          prepMs: prepMs,
-          ocrMs: 0,
-          ocrPasses: 0,
-          latencyMs: totalWatch.elapsedMilliseconds,
-          statusNote:
-              'REJECTED: GLARE (${(preprocessed.glareRatio * 100).toStringAsFixed(1)}% > ${(input.glareThreshold * 100).toStringAsFixed(0)}%)',
-        ),
-      );
-    }
-
     if (input.mode == ScanMode.graded) {
-      return _processGradedFrame(
-        input: input,
+      return _processGradedCapture(
         preprocessed: preprocessed,
         prepMs: prepMs,
         totalWatch: totalWatch,
       );
     }
-    return _processRawFrame(
-      input: input,
+    return _processRawCapture(
       preprocessed: preprocessed,
       prepMs: prepMs,
       totalWatch: totalWatch,
     );
   }
 
-  Future<PipelineFrameOutcome> _processRawFrame({
-    required RawFrameInput input,
-    required PreprocessedFrameResult preprocessed,
+  Future<CapturePipelineOutcome> _processRawCapture({
+    required PreprocessedPhotoResult preprocessed,
     required int prepMs,
     required Stopwatch totalWatch,
   }) async {
@@ -152,7 +77,6 @@ class CardScanPipeline {
     final ocrWatch = Stopwatch()..start();
     var ocrPasses = 2;
 
-    // Pass 1: Run topStrip OCR and bottomStrip rawGray OCR concurrently (2 calls).
     final initialResults = await Future.wait([
       _visionEngine.recognizeText(topPayload),
       _visionEngine.recognizeText(bottomTriPass.rawGray),
@@ -176,75 +100,124 @@ class CardScanPipeline {
     }
 
     var numberMatch = CollectorNumberParser.parse(pass1Text);
+    var numberSource = numberMatch != null ? 'ocr_raw' : null;
     var activePass = 'raw';
-    var bottomMetaText = pass1Text;
 
-    // Gate fallback bottom passes: only run when a card is aligned (topStrip
-    // yielded cardName or HP) and cap to at most 1 fallback pass per frame.
-    final hasCardPresence =
-        (topData.cardName != null && topData.cardName!.isNotEmpty) ||
-            topData.hp != null;
+    final pass1Meta = CollectorNumberParser.parseBottomMetadata(pass1Text);
+    var setCode = numberMatch?.setCodeHint ?? pass1Meta.setCode;
+    var setCodeSource = setCode != null ? 'ocr_raw' : null;
+    var regMark = pass1Meta.regulationMark;
+    var regMarkSource = regMark != null ? 'ocr_raw' : null;
 
-    if (numberMatch == null && hasCardPresence) {
-      final (passName, payload) = _selectFallbackPass(bottomTriPass);
-      activePass = passName;
-      ocrPasses += 1;
-      final blocks = await _visionEngine.recognizeText(payload);
-      final joined = blocks.map((b) => b.text).join(' ').trim();
-      roiTexts['bottomStrip($passName)'] = joined;
-      for (final b in blocks) {
-        rawLines.add(b.text);
+    if (numberMatch == null) {
+      final remainingPasses = _orderedFallbackPasses(bottomTriPass);
+      for (final (passName, sourceTag, payload) in remainingPasses) {
+        activePass = passName;
+        ocrPasses += 1;
+        final blocks = await _visionEngine.recognizeText(payload);
+        final joined = blocks.map((b) => b.text).join(' ').trim();
+        roiTexts['bottomStrip($passName)'] = joined;
+        for (final b in blocks) {
+          rawLines.add(b.text);
+        }
+
+        final meta = CollectorNumberParser.parseBottomMetadata(joined);
+        final candidateNumber = CollectorNumberParser.parse(joined);
+        if (candidateNumber != null) {
+          numberMatch = candidateNumber;
+          numberSource = sourceTag;
+          if (candidateNumber.setCodeHint != null) {
+            setCode = candidateNumber.setCodeHint;
+            setCodeSource = sourceTag;
+          }
+        }
+        if (setCode == null && meta.setCode != null) {
+          setCode = meta.setCode;
+          setCodeSource = sourceTag;
+        }
+        if (regMark == null && meta.regulationMark != null) {
+          regMark = meta.regulationMark;
+          regMarkSource = sourceTag;
+        }
+
+        if (numberMatch != null) {
+          break;
+        }
       }
-      if (joined.isNotEmpty) {
-        bottomMetaText = '$bottomMetaText $joined'.trim();
-      }
-      numberMatch = CollectorNumberParser.parse(joined);
     }
 
     ocrWatch.stop();
     final ocrMs = ocrWatch.elapsedMilliseconds;
-
-    final bottomMeta = CollectorNumberParser.parseBottomMetadata(bottomMetaText);
-    final setCode = numberMatch?.setCodeHint ?? bottomMeta.setCode;
-
     totalWatch.stop();
-    final extraction = FrameExtractionResult(
-      mode: ScanMode.raw,
-      sharpnessScore: preprocessed.sharpnessScore,
-      glareRatio: preprocessed.glareRatio,
-      cardName: topData.cardName,
-      collectorNumber: numberMatch?.formatted,
-      setCode: setCode,
-      regulationMark: bottomMeta.regulationMark,
-      hp: topData.hp,
-      rawLines: rawLines,
-      croppedCard: preprocessed.croppedCard,
+    final totalMs = totalWatch.elapsedMilliseconds;
+
+    final extracted = ExtractedFieldsPayload(
+      cardName: ExtractedField<String>(
+        value: topData.cardName,
+        source: topData.cardName != null ? 'ocr_raw' : null,
+      ),
+      collectorNumber: ExtractedField<String>(
+        value: numberMatch?.formatted,
+        source: numberSource,
+      ),
+      setCode: ExtractedField<String>(
+        value: setCode,
+        source: setCodeSource,
+      ),
+      regulationMark: ExtractedField<String>(
+        value: regMark,
+        source: regMarkSource,
+      ),
+      hp: ExtractedField<int>(
+        value: topData.hp,
+        source: topData.hp != null ? 'ocr_raw' : null,
+      ),
     );
 
-    DebugFrameArtifacts? debugArtifacts;
-    if (input.captureDebugSnapshot) {
-      final debugRoiPngs = <String, Uint8List>{
-        if (topPayload.encodedPngBytes != null)
-          'top_strip.png': topPayload.encodedPngBytes!,
-        if (bottomTriPass.rawGray.encodedPngBytes != null)
-          'bottom_strip_raw.png': bottomTriPass.rawGray.encodedPngBytes!,
-        if (bottomTriPass.clahe.encodedPngBytes != null)
-          'bottom_strip_clahe.png': bottomTriPass.clahe.encodedPngBytes!,
-        if (bottomTriPass.inverted?.encodedPngBytes != null)
-          'bottom_strip_inverted.png': bottomTriPass.inverted!.encodedPngBytes!,
-      };
-      debugArtifacts = DebugFrameArtifacts(
-        croppedCard: preprocessed.croppedCard,
-        roiPngs: debugRoiPngs,
-      );
-    }
+    final captureMetrics = CaptureMetrics(
+      sharpnessScore: preprocessed.sharpnessScore,
+      glareRatio: preprocessed.glareRatio,
+      isBlurry: preprocessed.isBlurry,
+      hasGlare: preprocessed.hasGlare,
+      prepMs: prepMs,
+      ocrMs: ocrMs,
+      totalMs: totalMs,
+      ocrPassesUsed: ocrPasses,
+    );
 
-    return PipelineFrameOutcome(
-      extractionResult: extraction,
-      debugArtifacts: debugArtifacts,
+    final readyForValidation = extracted.cardName.hasValue &&
+        extracted.collectorNumber.hasValue &&
+        !preprocessed.isBlurry &&
+        !preprocessed.hasGlare;
+
+    final data = ExtractedCardData(
+      mode: ScanMode.raw,
+      readyForValidation: readyForValidation,
+      captureMetrics: captureMetrics,
+      extracted: extracted,
+      rawLines: rawLines,
+      croppedCardJpegPath: preprocessed.croppedCardJpegPath,
+    );
+
+    final qualityFlag = preprocessed.isBlurry
+        ? 'BLUR_WARN'
+        : preprocessed.hasGlare
+            ? 'GLARE_WARN'
+            : 'OK';
+
+    return CapturePipelineOutcome(
+      extractedData: data,
+      debugSource: CaptureDebugSource(
+        mode: ScanMode.raw,
+        croppedCard: preprocessed.croppedCard,
+        topStrip: topPayload,
+        roiTriPass: bottomTriPass,
+      ),
       debugMetrics: ScannerDebugMetrics(
         sharpnessScore: preprocessed.sharpnessScore,
         glareRatio: preprocessed.glareRatio,
+        isBlurry: preprocessed.isBlurry,
+        hasGlare: preprocessed.hasGlare,
         activeBottomPass: activePass,
         parsedName: topData.cardName,
         parsedNumber: numberMatch?.formatted,
@@ -252,16 +225,15 @@ class CardScanPipeline {
         prepMs: prepMs,
         ocrMs: ocrMs,
         ocrPasses: ocrPasses,
-        latencyMs: totalWatch.elapsedMilliseconds,
+        totalMs: totalMs,
         statusNote:
-            'Name=${topData.cardName ?? "?"} #=${numberMatch?.formatted ?? "?"} HP=${topData.hp ?? "?"}',
+            '[$qualityFlag] Name=${topData.cardName ?? "?"} #=${numberMatch?.formatted ?? "?"} HP=${topData.hp ?? "?"}',
       ),
     );
   }
 
-  Future<PipelineFrameOutcome> _processGradedFrame({
-    required RawFrameInput input,
-    required PreprocessedFrameResult preprocessed,
+  Future<CapturePipelineOutcome> _processGradedCapture({
+    required PreprocessedPhotoResult preprocessed,
     required int prepMs,
     required Stopwatch totalWatch,
   }) async {
@@ -289,72 +261,123 @@ class CardScanPipeline {
       pass1Blocks,
       barcodeValue: primaryBarcode,
     );
+    var bestSource = 'ocr_raw';
     var activePass = 'raw';
 
-    if (!_isGradedComplete(bestSlabData) &&
-        (pass1Blocks.isNotEmpty || barcodes.isNotEmpty)) {
-      final (passName, payload) = _selectFallbackPass(triPass);
-      activePass = passName;
-      ocrPasses += 1;
-      final blocks = await _visionEngine.recognizeText(payload);
-      roiTexts['slabLabel($passName)'] =
-          blocks.map((b) => b.text).join(' | ');
-      for (final b in blocks) {
-        rawLines.add(b.text);
-      }
+    if (!_isGradedComplete(bestSlabData)) {
+      final remainingPasses = <(String name, String source, VisionImagePayload payload)>[
+        ('clahe', 'ocr_clahe', triPass.clahe),
+        if (triPass.meanLuminance < kDarkRoiMeanLuminanceThreshold)
+          ('inverted', 'ocr_inverted', triPass.inverted),
+      ];
 
-      final parsed = SlabLabelParser.parseBlocks(
-        blocks,
-        barcodeValue: primaryBarcode,
-      );
-      if (_slabCompleteness(parsed) > _slabCompleteness(bestSlabData)) {
-        bestSlabData = parsed;
+      for (final (passName, sourceTag, payload) in remainingPasses) {
+        activePass = passName;
+        ocrPasses += 1;
+        final blocks = await _visionEngine.recognizeText(payload);
+        roiTexts['slabLabel($passName)'] =
+            blocks.map((b) => b.text).join(' | ');
+        for (final b in blocks) {
+          rawLines.add(b.text);
+        }
+
+        final parsed = SlabLabelParser.parseBlocks(
+          blocks,
+          barcodeValue: primaryBarcode,
+        );
+        if (_slabCompleteness(parsed) > _slabCompleteness(bestSlabData)) {
+          bestSlabData = parsed;
+          bestSource = sourceTag;
+        }
+        if (_isGradedComplete(bestSlabData)) {
+          break;
+        }
       }
     }
 
     ocrWatch.stop();
     final ocrMs = ocrWatch.elapsedMilliseconds;
     totalWatch.stop();
+    final totalMs = totalWatch.elapsedMilliseconds;
 
-    final extraction = FrameExtractionResult(
-      mode: ScanMode.graded,
-      sharpnessScore: preprocessed.sharpnessScore,
-      glareRatio: preprocessed.glareRatio,
-      cardName: bestSlabData.cardName,
-      collectorNumber: bestSlabData.collectorNumber?.formatted,
-      setCode: bestSlabData.collectorNumber?.setCodeHint,
-      grader: bestSlabData.grader,
-      grade: bestSlabData.grade,
-      certNumber: bestSlabData.certNumber,
+    final certSource = bestSlabData.certFromBarcode
+        ? 'barcode'
+        : (bestSlabData.certNumber != null ? bestSource : null);
+
+    final extracted = ExtractedFieldsPayload(
+      cardName: ExtractedField<String>(
+        value: bestSlabData.cardName,
+        source: bestSlabData.cardName != null ? bestSource : null,
+      ),
+      collectorNumber: ExtractedField<String>(
+        value: bestSlabData.collectorNumber?.formatted,
+        source: bestSlabData.collectorNumber != null ? bestSource : null,
+      ),
+      setCode: ExtractedField<String>(
+        value: bestSlabData.collectorNumber?.setCodeHint,
+        source: bestSlabData.collectorNumber?.setCodeHint != null
+            ? bestSource
+            : null,
+      ),
+    );
+
+    final gradedData = GradedExtractionData(
+      grader: ExtractedField<String>(
+        value: bestSlabData.grader,
+        source: bestSlabData.grader != null ? bestSource : null,
+      ),
+      grade: ExtractedField<String>(
+        value: bestSlabData.grade,
+        source: bestSlabData.grade != null ? bestSource : null,
+      ),
+      certNumber: ExtractedField<String>(
+        value: bestSlabData.certNumber,
+        source: certSource,
+      ),
       certFromBarcode: bestSlabData.certFromBarcode,
       releaseYear: bestSlabData.releaseYear,
       setLine: bestSlabData.setLine,
-      rawLines: rawLines,
-      croppedCard: preprocessed.croppedCard,
     );
 
-    DebugFrameArtifacts? debugArtifacts;
-    if (input.captureDebugSnapshot) {
-      final debugRoiPngs = <String, Uint8List>{
-        if (triPass.rawGray.encodedPngBytes != null)
-          'slab_label_raw.png': triPass.rawGray.encodedPngBytes!,
-        if (triPass.clahe.encodedPngBytes != null)
-          'slab_label_clahe.png': triPass.clahe.encodedPngBytes!,
-        if (triPass.inverted?.encodedPngBytes != null)
-          'slab_label_inverted.png': triPass.inverted!.encodedPngBytes!,
-      };
-      debugArtifacts = DebugFrameArtifacts(
-        croppedCard: preprocessed.croppedCard,
-        roiPngs: debugRoiPngs,
-      );
-    }
+    final readyForValidation = gradedData.grader.hasValue &&
+        gradedData.grade.hasValue &&
+        gradedData.certNumber.hasValue &&
+        !preprocessed.isBlurry &&
+        !preprocessed.hasGlare;
 
-    return PipelineFrameOutcome(
-      extractionResult: extraction,
-      debugArtifacts: debugArtifacts,
+    final captureMetrics = CaptureMetrics(
+      sharpnessScore: preprocessed.sharpnessScore,
+      glareRatio: preprocessed.glareRatio,
+      isBlurry: preprocessed.isBlurry,
+      hasGlare: preprocessed.hasGlare,
+      prepMs: prepMs,
+      ocrMs: ocrMs,
+      totalMs: totalMs,
+      ocrPassesUsed: ocrPasses,
+    );
+
+    final data = ExtractedCardData(
+      mode: ScanMode.graded,
+      readyForValidation: readyForValidation,
+      captureMetrics: captureMetrics,
+      extracted: extracted,
+      graded: gradedData,
+      rawLines: rawLines,
+      croppedCardJpegPath: preprocessed.croppedCardJpegPath,
+    );
+
+    return CapturePipelineOutcome(
+      extractedData: data,
+      debugSource: CaptureDebugSource(
+        mode: ScanMode.graded,
+        croppedCard: preprocessed.croppedCard,
+        roiTriPass: triPass,
+      ),
       debugMetrics: ScannerDebugMetrics(
         sharpnessScore: preprocessed.sharpnessScore,
         glareRatio: preprocessed.glareRatio,
+        isBlurry: preprocessed.isBlurry,
+        hasGlare: preprocessed.hasGlare,
         activeBottomPass: activePass,
         parsedName: bestSlabData.cardName,
         parsedNumber: bestSlabData.collectorNumber?.formatted,
@@ -363,29 +386,33 @@ class CardScanPipeline {
         prepMs: prepMs,
         ocrMs: ocrMs,
         ocrPasses: ocrPasses,
-        latencyMs: totalWatch.elapsedMilliseconds,
+        totalMs: totalMs,
         statusNote:
             'Grader=${bestSlabData.grader ?? "?"} Grade=${bestSlabData.grade ?? "?"} Cert=${bestSlabData.certNumber ?? "?"}',
       ),
     );
   }
 
-  /// Picks at most one fallback enhancement pass per frame: inverted for dark
-  /// borders (`meanLuminance < 90`), otherwise CLAHE.
-  static (String, VisionImagePayload) _selectFallbackPass(
+  static List<(String, String, VisionImagePayload)> _orderedFallbackPasses(
     TriPassPayload triPass,
   ) {
-    if (triPass.meanLuminance < kDarkRoiMeanLuminanceThreshold &&
-        triPass.inverted != null) {
-      return ('inverted', triPass.inverted!);
+    if (triPass.meanLuminance < kDarkRoiMeanLuminanceThreshold) {
+      return [
+        ('inverted', 'ocr_inverted', triPass.inverted),
+        ('clahe', 'ocr_clahe', triPass.clahe),
+      ];
     }
-    return ('clahe', triPass.clahe);
+    return [
+      ('clahe', 'ocr_clahe', triPass.clahe),
+      ('inverted', 'ocr_inverted', triPass.inverted),
+    ];
   }
 
   static bool _isGradedComplete(SlabLabelData data) =>
       data.grader != null &&
       data.grade != null &&
-      (data.certNumber != null || data.cardName != null);
+      data.certNumber != null &&
+      data.cardName != null;
 
   static int _slabCompleteness(SlabLabelData data) {
     var score = 0;

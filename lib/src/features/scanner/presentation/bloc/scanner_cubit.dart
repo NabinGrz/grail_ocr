@@ -6,18 +6,17 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../data/vision/frame_preprocessor.dart';
+import '../../domain/entities/extracted_card_data.dart';
 import '../../domain/entities/scan_mode.dart';
 import '../../domain/entities/scanner_debug_metrics.dart';
 import '../../domain/entities/scanner_failure.dart';
+import '../../domain/entities/scanner_guide_geometry.dart';
 import '../../domain/services/card_scan_pipeline.dart';
-import '../../domain/services/scan_consensus_tracker.dart';
 import 'scanner_state.dart';
 
 class ScannerCubit extends Cubit<ScannerState> {
   ScannerCubit({
     required this._pipeline,
-    required this._consensusTracker,
-    this._minFrameInterval = const Duration(milliseconds: 280),
     Future<void> Function()? hapticFeedback,
     Future<Directory> Function()? tempDirectoryProvider,
   })  : _hapticFeedback = hapticFeedback ?? HapticFeedback.mediumImpact,
@@ -25,23 +24,17 @@ class ScannerCubit extends Cubit<ScannerState> {
         super(const ScannerState());
 
   final CardScanPipeline _pipeline;
-  final ScanConsensusTracker _consensusTracker;
-  final Duration _minFrameInterval;
   final Future<void> Function() _hapticFeedback;
   final Future<Directory> Function() _tempDirectoryProvider;
 
-  bool _isInferenceActive = false;
-  DateTime _lastProcessedAt = DateTime.fromMillisecondsSinceEpoch(0);
-  bool _captureDebugSnapshotNextFrame = false;
-
-  bool get captureDebugSnapshotNextFrame => _captureDebugSnapshotNextFrame;
+  CaptureDebugSource? _latestDebugSource;
 
   void setCameraReady(bool ready) {
     emit(state.copyWith(isCameraReady: ready, clearFailure: true));
   }
 
   void reportFailure(ScannerFailure failure) {
-    emit(state.copyWith(failure: failure, isProcessingFrame: false));
+    emit(state.copyWith(failure: failure, isCapturing: false));
   }
 
   void clearFailure() {
@@ -52,15 +45,14 @@ class ScannerCubit extends Cubit<ScannerState> {
     if (state.mode == mode) {
       return;
     }
-    _consensusTracker.reset();
-    _captureDebugSnapshotNextFrame = false;
+    _latestDebugSource = null;
     emit(
       state.copyWith(
         mode: mode,
-        clearLockedData: true,
+        clearCapturedData: true,
         clearNonBlockingHint: true,
         clearSavedDebugRoisPath: true,
-        consensusReason: '',
+        hasDebugSnapshots: false,
         debugMetrics: const ScannerDebugMetrics(),
         clearFailure: true,
       ),
@@ -73,12 +65,10 @@ class ScannerCubit extends Cubit<ScannerState> {
 
   void toggleDebugOverlay() {
     final next = !state.showDebugOverlay;
-    if (!next) {
-      _captureDebugSnapshotNextFrame = false;
-    }
     emit(
       state.copyWith(
         showDebugOverlay: next,
+        hasDebugSnapshots: _latestDebugSource != null,
         clearSavedDebugRoisPath: !next,
       ),
     );
@@ -88,173 +78,94 @@ class ScannerCubit extends Cubit<ScannerState> {
     emit(state.copyWith(selectedFinish: finish));
   }
 
-  void resumeScanning() {
-    _consensusTracker.reset();
+  void retakeCapture() {
     emit(
       state.copyWith(
-        clearLockedData: true,
+        clearCapturedData: true,
         clearNonBlockingHint: true,
         selectedFinish: CardFinish.normal,
-        consensusReason: '',
         clearFailure: true,
       ),
     );
   }
 
-  /// Arm one-shot debug snapshot encoding for the next sharp camera frame so
-  /// normal scanning with the debug overlay open incurs zero PNG overhead.
-  void saveDebugRois() {
-    _captureDebugSnapshotNextFrame = true;
+  void confirmCapture(ExtractedCardData confirmedData) {
     emit(
       state.copyWith(
-        clearSavedDebugRoisPath: true,
-        nonBlockingHint: 'Capturing debug ROIs on next sharp frame...',
+        clearCapturedData: true,
+        selectedFinish: CardFinish.normal,
+        nonBlockingHint:
+            'Confirmed: ${confirmedData.extracted.cardName.value ?? "Card"} '
+            '(${confirmedData.extracted.collectorNumber.value ?? confirmedData.graded?.certNumber.value ?? "—"})',
         clearFailure: true,
       ),
     );
   }
 
-  Future<String> _writeDebugArtifacts(DebugFrameArtifacts artifacts) async {
-    final tempDir = await _tempDirectoryProvider();
-    final ts = DateTime.now().millisecondsSinceEpoch;
-    final outDir = Directory(p.join(tempDir.path, 'grail_debug_rois_$ts'));
-    await outDir.create(recursive: true);
-
-    if (artifacts.croppedCard != null) {
-      final cardPng = await FramePreprocessor.encodeCroppedCardPng(
-        artifacts.croppedCard!,
-      );
-      await File(p.join(outDir.path, 'cropped_card.png')).writeAsBytes(
-        cardPng,
-        flush: true,
-      );
-    }
-
-    for (final entry in artifacts.roiPngs.entries) {
-      await File(p.join(outDir.path, entry.key)).writeAsBytes(
-        entry.value,
-        flush: true,
-      );
-    }
-
-    return outDir.path;
-  }
-
-  /// Evaluates a single frame if not already processing or locked, enforcing
-  /// throttling without queuing frames.
-  Future<void> processCameraFrame(RawFrameInput Function() frameBuilder) async {
-    if (_isInferenceActive || state.isLocked || !state.isCameraReady) {
+  /// Processes a single high-resolution still photo captured via `takePicture`,
+  /// deleting the raw full-res temp file immediately once preprocessing finishes.
+  Future<void> captureAndExtract({
+    required String photoPath,
+    required Size viewportSize,
+    int sensorOrientation = 90,
+  }) async {
+    if (state.isCapturing || !state.isCameraReady) {
+      _deleteRawTempPhoto(photoPath);
       return;
     }
 
-    final now = DateTime.now();
-    if (now.difference(_lastProcessedAt) < _minFrameInterval) {
-      return;
-    }
-
-    _isInferenceActive = true;
-    _lastProcessedAt = now;
-    emit(state.copyWith(isProcessingFrame: true));
+    emit(
+      state.copyWith(
+        isCapturing: true,
+        clearNonBlockingHint: true,
+        clearSavedDebugRoisPath: true,
+        clearFailure: true,
+      ),
+    );
 
     try {
-      final captureSnapshot = _captureDebugSnapshotNextFrame;
-      final builtInput = frameBuilder();
-      final frameInput = captureSnapshot
-          ? builtInput.copyWith(captureDebugSnapshot: true)
-          : builtInput;
+      final tempDir = await _tempDirectoryProvider();
+      final guide = ScannerGuideGeometry.computeNormalizedGuideRect(
+        viewportSize,
+        state.mode,
+      );
 
-      final outcome = await _pipeline.processFrame(frameInput);
+      final outcome = await _pipeline.processCapturedPhoto(
+        CapturedPhotoInput(
+          photoPath: photoPath,
+          outputDirectoryPath: tempDir.path,
+          previewAspectRatio: viewportSize.width / viewportSize.height,
+          normalizedGuide: NormalizedRect(
+            left: guide.left,
+            top: guide.top,
+            width: guide.width,
+            height: guide.height,
+          ),
+          mode: state.mode,
+          sensorOrientation: sensorOrientation,
+        ),
+      );
 
       if (isClosed) {
         return;
       }
 
-      String? savedPath;
-      if (captureSnapshot && outcome.debugArtifacts != null) {
-        _captureDebugSnapshotNextFrame = false;
-        savedPath = await _writeDebugArtifacts(outcome.debugArtifacts!);
-        if (isClosed) {
-          return;
-        }
-      }
-
-      if (outcome.extractionResult == null) {
-        emit(
-          state.copyWith(
-            isProcessingFrame: false,
-            debugMetrics: outcome.debugMetrics,
-            nonBlockingHint: outcome.nonBlockingHint,
-            clearNonBlockingHint: outcome.nonBlockingHint == null,
-            savedDebugRoisPath: savedPath,
-            clearFailure: true,
-          ),
-        );
+      _latestDebugSource = outcome.debugSource;
+      await _hapticFeedback();
+      if (isClosed) {
         return;
       }
 
-      final decision = _consensusTracker.recordFrame(outcome.extractionResult!);
-      final metricsWithVotes = ScannerDebugMetrics(
-        sharpnessScore: outcome.debugMetrics.sharpnessScore,
-        glareRatio: outcome.debugMetrics.glareRatio,
-        rejectedByBlurGate: outcome.debugMetrics.rejectedByBlurGate,
-        rejectedByGlareGate: outcome.debugMetrics.rejectedByGlareGate,
-        activeBottomPass: outcome.debugMetrics.activeBottomPass,
-        parsedName: outcome.debugMetrics.parsedName,
-        parsedNumber: outcome.debugMetrics.parsedNumber,
-        roiOcrTexts: outcome.debugMetrics.roiOcrTexts,
-        detectedBarcodes: outcome.debugMetrics.detectedBarcodes,
-        fieldVotes: decision.fieldVotes,
-        prepMs: outcome.debugMetrics.prepMs,
-        ocrMs: outcome.debugMetrics.ocrMs,
-        ocrPasses: outcome.debugMetrics.ocrPasses,
-        latencyMs: outcome.debugMetrics.latencyMs,
-        statusNote: outcome.debugMetrics.statusNote,
+      emit(
+        state.copyWith(
+          isCapturing: false,
+          capturedData: outcome.extractedData,
+          debugMetrics: outcome.debugMetrics,
+          hasDebugSnapshots: true,
+          clearNonBlockingHint: true,
+          clearFailure: true,
+        ),
       );
-
-      if (decision.isLocked) {
-        String? jpegPath;
-        final sharpestCard = decision.sharpestCroppedCard;
-        if (sharpestCard != null) {
-          final jpegBytes = await FramePreprocessor.encodeCroppedCardJpeg(
-            sharpestCard,
-          );
-          final tempDir = await _tempDirectoryProvider();
-          final ts = DateTime.now().millisecondsSinceEpoch;
-          final file = File(p.join(tempDir.path, 'grail_card_$ts.jpg'));
-          await file.writeAsBytes(jpegBytes, flush: true);
-          jpegPath = file.path;
-        }
-
-        await _hapticFeedback();
-        if (isClosed) {
-          return;
-        }
-
-        emit(
-          state.copyWith(
-            isProcessingFrame: false,
-            debugMetrics: metricsWithVotes,
-            lockedData: decision.extractedData.copyWith(
-              croppedCardJpegPath: jpegPath,
-            ),
-            consensusReason: decision.reason,
-            savedDebugRoisPath: savedPath,
-            clearNonBlockingHint: true,
-            clearFailure: true,
-          ),
-        );
-      } else {
-        emit(
-          state.copyWith(
-            isProcessingFrame: false,
-            debugMetrics: metricsWithVotes,
-            consensusReason: decision.reason,
-            savedDebugRoisPath: savedPath,
-            clearNonBlockingHint: true,
-            clearFailure: true,
-          ),
-        );
-      }
     } catch (error) {
       if (isClosed) {
         return;
@@ -263,17 +174,81 @@ class ScannerCubit extends Cubit<ScannerState> {
           ? error
           : ScannerFailure(
               kind: ScannerFailureKind.unknown,
-              message: 'Scan frame processing failed: $error',
+              message: 'Photo capture extraction failed: $error',
               cause: error,
             );
       emit(
         state.copyWith(
-          isProcessingFrame: false,
+          isCapturing: false,
           failure: failure,
         ),
       );
     } finally {
-      _isInferenceActive = false;
+      _deleteRawTempPhoto(photoPath);
+    }
+  }
+
+  Future<void> saveDebugRois() async {
+    final source = _latestDebugSource;
+    if (source == null) {
+      emit(
+        state.copyWith(
+          nonBlockingHint: 'Capture a card photo first to save debug ROIs.',
+        ),
+      );
+      return;
+    }
+
+    try {
+      final pngMap = await FramePreprocessor.encodeDebugRoiPngs(
+        croppedCard: source.croppedCard,
+        mode: source.mode,
+        topStrip: source.topStrip,
+        roiTriPass: source.roiTriPass,
+      );
+      final tempDir = await _tempDirectoryProvider();
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final outDir = Directory(p.join(tempDir.path, 'grail_debug_rois_$ts'));
+      await outDir.create(recursive: true);
+
+      for (final entry in pngMap.entries) {
+        await File(p.join(outDir.path, entry.key)).writeAsBytes(
+          entry.value,
+          flush: true,
+        );
+      }
+
+      if (!isClosed) {
+        emit(
+          state.copyWith(
+            savedDebugRoisPath: outDir.path,
+            clearFailure: true,
+          ),
+        );
+      }
+    } catch (error) {
+      if (!isClosed) {
+        emit(
+          state.copyWith(
+            failure: ScannerFailure(
+              kind: ScannerFailureKind.unknown,
+              message: 'Failed to save debug ROIs: $error',
+              cause: error,
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  void _deleteRawTempPhoto(String photoPath) {
+    try {
+      final file = File(photoPath);
+      if (file.existsSync()) {
+        file.deleteSync();
+      }
+    } catch (_) {
+      // Best-effort cleanup of raw temporary camera photo.
     }
   }
 }

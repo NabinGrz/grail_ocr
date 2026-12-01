@@ -3,38 +3,66 @@ import 'scan_mode.dart';
 class ExtractedField<T> {
   const ExtractedField({
     this.value,
-    this.votes = 0,
+    this.source,
     this.alternates = const [],
   });
 
   final T? value;
-  final int votes;
+  final String? source;
   final List<T> alternates;
 
   bool get hasValue => value != null;
 
+  ExtractedField<T> copyWith({
+    T? value,
+    bool clearValue = false,
+    String? source,
+    List<T>? alternates,
+  }) {
+    return ExtractedField<T>(
+      value: clearValue ? null : (value ?? this.value),
+      source: source ?? this.source,
+      alternates: alternates ?? this.alternates,
+    );
+  }
+
   Map<String, Object?> toJson() => {
         'value': value,
-        'votes': votes,
+        'source': source,
         'alternates': alternates,
       };
 }
 
 class CaptureMetrics {
   const CaptureMetrics({
-    required this.framesEvaluated,
     required this.sharpnessScore,
     required this.glareRatio,
+    this.isBlurry = false,
+    this.hasGlare = false,
+    this.prepMs = 0,
+    this.ocrMs = 0,
+    this.totalMs = 0,
+    this.ocrPassesUsed = 0,
   });
 
-  final int framesEvaluated;
   final double sharpnessScore;
   final double glareRatio;
+  final bool isBlurry;
+  final bool hasGlare;
+  final int prepMs;
+  final int ocrMs;
+  final int totalMs;
+  final int ocrPassesUsed;
 
   Map<String, Object?> toJson() => {
-        'framesEvaluated': framesEvaluated,
         'sharpnessScore': double.parse(sharpnessScore.toStringAsFixed(2)),
         'glareRatio': double.parse(glareRatio.toStringAsFixed(4)),
+        'isBlurry': isBlurry,
+        'hasGlare': hasGlare,
+        'prepMs': prepMs,
+        'ocrMs': ocrMs,
+        'totalMs': totalMs,
+        'ocrPassesUsed': ocrPassesUsed,
       };
 }
 
@@ -52,6 +80,22 @@ class ExtractedFieldsPayload {
   final ExtractedField<String> setCode;
   final ExtractedField<String> regulationMark;
   final ExtractedField<int> hp;
+
+  ExtractedFieldsPayload copyWith({
+    ExtractedField<String>? cardName,
+    ExtractedField<String>? collectorNumber,
+    ExtractedField<String>? setCode,
+    ExtractedField<String>? regulationMark,
+    ExtractedField<int>? hp,
+  }) {
+    return ExtractedFieldsPayload(
+      cardName: cardName ?? this.cardName,
+      collectorNumber: collectorNumber ?? this.collectorNumber,
+      setCode: setCode ?? this.setCode,
+      regulationMark: regulationMark ?? this.regulationMark,
+      hp: hp ?? this.hp,
+    );
+  }
 
   Map<String, Object?> toJson() => {
         'cardName': cardName.toJson(),
@@ -79,11 +123,29 @@ class GradedExtractionData {
   final int? releaseYear;
   final String? setLine;
 
+  GradedExtractionData copyWith({
+    ExtractedField<String>? grader,
+    ExtractedField<String>? grade,
+    ExtractedField<String>? certNumber,
+    bool? certFromBarcode,
+    int? releaseYear,
+    String? setLine,
+  }) {
+    return GradedExtractionData(
+      grader: grader ?? this.grader,
+      grade: grade ?? this.grade,
+      certNumber: certNumber ?? this.certNumber,
+      certFromBarcode: certFromBarcode ?? this.certFromBarcode,
+      releaseYear: releaseYear ?? this.releaseYear,
+      setLine: setLine ?? this.setLine,
+    );
+  }
+
   Map<String, Object?> toJson() => {
         'grader': grader.toJson(),
         'grade': grade.toJson(),
         'certNumber': certNumber.toJson(),
-        'certSource': certFromBarcode ? 'barcode' : 'ocr',
+        'certSource': certFromBarcode ? 'barcode' : (certNumber.source ?? 'ocr'),
         'releaseYear': releaseYear,
         'setLine': setLine,
       };
@@ -108,15 +170,27 @@ class ExtractedCardData {
   final List<String> rawLines;
   final String? croppedCardJpegPath;
 
+  bool get hasRequiredFields {
+    if (mode == ScanMode.graded) {
+      return (graded?.grader.hasValue ?? false) &&
+          (graded?.grade.hasValue ?? false) &&
+          (graded?.certNumber.hasValue ?? false);
+    }
+    return extracted.cardName.hasValue && extracted.collectorNumber.hasValue;
+  }
+
   ExtractedCardData copyWith({
+    bool? readyForValidation,
+    ExtractedFieldsPayload? extracted,
+    GradedExtractionData? graded,
     String? croppedCardJpegPath,
   }) {
     return ExtractedCardData(
       mode: mode,
-      readyForValidation: readyForValidation,
+      readyForValidation: readyForValidation ?? this.readyForValidation,
       captureMetrics: captureMetrics,
-      extracted: extracted,
-      graded: graded,
+      extracted: extracted ?? this.extracted,
+      graded: graded ?? this.graded,
       rawLines: rawLines,
       croppedCardJpegPath: croppedCardJpegPath ?? this.croppedCardJpegPath,
     );

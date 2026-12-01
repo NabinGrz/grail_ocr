@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/material.dart' show Size;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grail_ocr/src/core/utils/card_text_normalizer.dart';
 import 'package:grail_ocr/src/features/scanner/data/vision/frame_preprocessor.dart';
@@ -13,15 +14,15 @@ import 'package:grail_ocr/src/features/scanner/domain/parsers/slab_label_parser.
 import 'package:grail_ocr/src/features/scanner/domain/parsers/top_strip_parser.dart';
 import 'package:grail_ocr/src/features/scanner/domain/services/card_scan_pipeline.dart';
 import 'package:grail_ocr/src/features/scanner/domain/services/on_device_vision_engine.dart';
-import 'package:grail_ocr/src/features/scanner/domain/services/scan_consensus_tracker.dart';
 import 'package:grail_ocr/src/features/scanner/presentation/bloc/scanner_cubit.dart';
 import 'package:opencv_dart/opencv_dart.dart' as cv;
 
 class _StubVisionEngine implements OnDeviceVisionEngine {
-  _StubVisionEngine(this.handler);
+  _StubVisionEngine(this.handler, {this.barcodeHandler});
 
   final List<OcrTextBlock> Function(int callIndex, VisionImagePayload image)
-  handler;
+      handler;
+  final List<String> Function(VisionImagePayload image)? barcodeHandler;
   int ocrCallCount = 0;
 
   @override
@@ -32,48 +33,70 @@ class _StubVisionEngine implements OnDeviceVisionEngine {
 
   @override
   Future<List<String>> detectBarcodes(VisionImagePayload image) async =>
-      const [];
+      barcodeHandler?.call(image) ?? const [];
 
   @override
   Future<void> dispose() async {}
 }
 
-RawFrameInput _buildSyntheticYuvFrame({
-  int width = 1280,
-  int height = 720,
-  int sensorOrientation = 90,
-  double previewAspectRatio = 390 / 844,
-  int darkY = 40,
-  int lightY = 180,
-  int checkerStep = 4,
+Uint8List _buildSyntheticJpeg({
+  int width = 1080,
+  int height = 1920,
+  int darkLuma = 40,
+  int lightLuma = 180,
+  int checkerStep = 8,
   bool flatBlur = false,
-  bool captureDebugSnapshot = false,
 }) {
-  final y = Uint8List(width * height);
-  final uvLen = (width ~/ 2) * (height ~/ 2);
-  final u = Uint8List(uvLen)..fillRange(0, uvLen, 128);
-  final v = Uint8List(uvLen)..fillRange(0, uvLen, 128);
-
+  final bytes = Uint8List(width * height);
   if (flatBlur) {
-    y.fillRange(0, y.length, darkY);
+    bytes.fillRange(0, bytes.length, darkLuma);
   } else {
     for (var r = 0; r < height; r++) {
       for (var c = 0; c < width; c++) {
-        y[r * width + c] = ((r ~/ checkerStep + c ~/ checkerStep) % 2 == 0)
-            ? darkY
-            : lightY;
+        bytes[r * width + c] =
+            ((r ~/ checkerStep + c ~/ checkerStep) % 2 == 0)
+                ? darkLuma
+                : lightLuma;
       }
     }
   }
+  final gray = cv.Mat.fromList(height, width, cv.MatType.CV_8UC1, bytes);
+  final bgr = cv.cvtColor(gray, cv.COLOR_GRAY2BGR);
+  try {
+    final (ok, encoded) = cv.imencode('.jpg', bgr);
+    if (!ok) {
+      throw StateError('Failed to encode synthetic test JPEG');
+    }
+    return encoded;
+  } finally {
+    bgr.dispose();
+    gray.dispose();
+  }
+}
 
-  return RawFrameInput(
-    planes: [y, u, v],
-    bytesPerRow: [width, width ~/ 2, width ~/ 2],
-    bytesPerPixel: const [1, 1, 1],
-    width: width,
-    height: height,
-    format: RawImageFormat.yuv420,
-    sensorOrientation: sensorOrientation,
+CapturedPhotoInput _buildCapturedPhotoInput({
+  Uint8List? jpegBytes,
+  String? photoPath,
+  String? outputDirectoryPath,
+  ScanMode mode = ScanMode.raw,
+  double previewAspectRatio = 390 / 844,
+  int darkLuma = 40,
+  int lightLuma = 180,
+  int checkerStep = 8,
+  bool flatBlur = false,
+}) {
+  return CapturedPhotoInput(
+    photoPath: photoPath,
+    jpegBytes: photoPath == null
+        ? (jpegBytes ??
+            _buildSyntheticJpeg(
+              darkLuma: darkLuma,
+              lightLuma: lightLuma,
+              checkerStep: checkerStep,
+              flatBlur: flatBlur,
+            ))
+        : null,
+    outputDirectoryPath: outputDirectoryPath,
     previewAspectRatio: previewAspectRatio,
     normalizedGuide: const NormalizedRect(
       left: 0.11,
@@ -81,48 +104,7 @@ RawFrameInput _buildSyntheticYuvFrame({
       width: 0.78,
       height: 0.50,
     ),
-    mode: ScanMode.raw,
-    captureDebugSnapshot: captureDebugSnapshot,
-  );
-}
-
-RawFrameInput _buildSyntheticBgraFrame({
-  int width = 720,
-  int height = 1280,
-  int darkLuma = 160,
-  int lightLuma = 250,
-  int checkerStep = 4,
-}) {
-  final bgra = Uint8List(width * height * 4);
-  for (var r = 0; r < height; r++) {
-    for (var c = 0; c < width; c++) {
-      final v = ((r ~/ checkerStep + c ~/ checkerStep) % 2 == 0)
-          ? darkLuma
-          : lightLuma;
-      final idx = (r * width + c) * 4;
-      bgra[idx] = v;
-      bgra[idx + 1] = v;
-      bgra[idx + 2] = v;
-      bgra[idx + 3] = 255;
-    }
-  }
-  return RawFrameInput(
-    planes: [bgra],
-    bytesPerRow: [width * 4],
-    bytesPerPixel: const [4],
-    width: width,
-    height: height,
-    format: RawImageFormat.bgra8888,
-    sensorOrientation: 0,
-    previewAspectRatio: 390 / 844,
-    normalizedGuide: const NormalizedRect(
-      left: 0.11,
-      top: 0.17,
-      width: 0.78,
-      height: 0.50,
-    ),
-    mode: ScanMode.raw,
-    captureDebugSnapshot: false,
+    mode: mode,
   );
 }
 
@@ -322,11 +304,10 @@ void main() {
     });
   });
 
-  group('FramePreprocessor Alignment & Gates', () {
-    test('maps mismatched BoxFit.cover screen vs camera aspect ratio with +4% padding', () {
-      // Camera upright frame: 720x1280 (aspect 0.5625)
+  group('FramePreprocessor Still-JPEG Capture', () {
+    test('maps mismatched BoxFit.cover preview vs still photo aspect ratio with +4% padding', () {
+      // Decoded portrait photo: 720x1280 (aspect 0.5625)
       // Screen viewport: 390x844 (aspect ~0.462 < 0.5625 -> horizontal crop)
-      // visibleH = 1280, visibleW = 1280 * (390/844) = 591.47, offsetX = 64.27
       final rect = FramePreprocessor.computePreviewToFrameCropRect(
         frameWidth: 720,
         frameHeight: 1280,
@@ -339,15 +320,12 @@ void main() {
         ),
       );
 
-      // Expected padded normalized bounds:
-      // normLeft = (64.27 + 0.11*591.47)/720 = 0.1796 -> -0.04 => ~0.1396 (~101px)
-      // normRight = (64.27 + 0.89*591.47)/720 = 0.8204 -> +0.04 => ~0.8604 (~619px)
       expect(rect.x, inInclusiveRange(96, 106));
       expect(rect.x + rect.width, inInclusiveRange(614, 624));
       expect(rect.y, inInclusiveRange(160, 172));
       expect(rect.y + rect.height, inInclusiveRange(902, 914));
 
-      // Edge-clamping test when guide touches [0, 1] and frame is taller than viewport
+      // Still photo taller than preview viewport -> vertical crop & clamp
       final clamped = FramePreprocessor.computePreviewToFrameCropRect(
         frameWidth: 720,
         frameHeight: 1600,
@@ -365,329 +343,137 @@ void main() {
       expect(clamped.y + clamped.height, lessThan(1500));
     });
 
-    test('enforces relaxed blur (40.0) and glare (>252, >30%) gates and skips live JPEG encode', () async {
-      const preprocessor = FramePreprocessor();
-
-      // Clean frame with sharpness > 40 and no glare
-      final okResult = await preprocessor.process(_buildSyntheticYuvFrame());
-      expect(okResult.isBlurry, isFalse);
-      expect(okResult.isGlared, isFalse);
-      expect(okResult.sharpnessScore, greaterThan(kDefaultSharpnessThreshold));
-      expect(okResult.croppedCard, isNotNull);
-      expect(okResult.bottomStripTriPass, isNotNull);
-
-      // On-demand JPEG encoding works cleanly
-      final jpeg = await FramePreprocessor.encodeCroppedCardJpeg(
-        okResult.croppedCard!,
+    test('computes smart ROI normalization bounds (<200px upscale, >1400px downscale)', () {
+      expect(
+        FramePreprocessor.computeSmartRoiTargetSize(width: 600, height: 110),
+        (1200, 220),
       );
-      expect(jpeg, isNotEmpty);
-
-      // White border / bright card at luminance 250 (< 252) must NOT trip glare gate!
-      // Tested with BGRA (exact 1:1 luminance) and studio-range BT.601 YUV (lightY: 230).
-      final brightBgraNonGlare = await preprocessor.process(
-        _buildSyntheticBgraFrame(darkLuma: 160, lightLuma: 250),
+      expect(
+        FramePreprocessor.computeSmartRoiTargetSize(width: 2800, height: 440),
+        (1400, 220),
       );
-      expect(brightBgraNonGlare.isGlared, isFalse);
-
-      final brightYuvNonGlare = await preprocessor.process(
-        _buildSyntheticYuvFrame(darkY: 160, lightY: 230),
+      expect(
+        FramePreprocessor.computeSmartRoiTargetSize(width: 1000, height: 260),
+        isNull,
       );
-      expect(brightYuvNonGlare.isGlared, isFalse);
-
-      // Blown-out reflection at luminance 255 (> 252) across > 30% of pixels trips glare gate.
-      final blownGlare = await preprocessor.process(
-        _buildSyntheticYuvFrame(darkY: 120, lightY: 255, checkerStep: 2),
-      );
-      expect(blownGlare.isGlared, isTrue);
-      expect(blownGlare.glareRatio, greaterThan(0.30));
-
-      // Flat blurry frame is rejected by blur gate (< 40.0).
-      final blurry = await preprocessor.process(
-        _buildSyntheticYuvFrame(flatBlur: true),
-      );
-      expect(blurry.isBlurry, isTrue);
-      expect(blurry.sharpnessScore, lessThan(40.0));
     });
 
-    test('maps upright rotated crop rect back to raw sensor coordinates for 0/90/180/270', () {
-      final rot90 = cv.Rect(100, 200, 400, 600);
-      final raw90 = FramePreprocessor.rotatedRectToRawRect(
-        rot90,
-        rawWidth: 1280,
-        rawHeight: 720,
-        sensorOrientation: 90,
-      );
-      expect(raw90.x, 200);
-      expect(raw90.y, 720 - (100 + 400));
-      expect(raw90.width, 600);
-      expect(raw90.height, 400);
+    test('preprocesses still JPEG with non-fatal blur/glare flags, NV21 payloads, and saves card JPEG', () async {
+      final tempDir = await Directory.systemTemp.createTemp('grail_photo_prep_');
+      addTearDown(() async {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
 
-      final raw270 = FramePreprocessor.rotatedRectToRawRect(
-        rot90,
-        rawWidth: 1280,
-        rawHeight: 720,
-        sensorOrientation: 270,
-      );
-      expect(raw270.x, 1280 - (200 + 600));
-      expect(raw270.y, 100);
-      expect(raw270.width, 600);
-      expect(raw270.height, 400);
-
-      final raw180 = FramePreprocessor.rotatedRectToRawRect(
-        cv.Rect(50, 80, 300, 500),
-        rawWidth: 720,
-        rawHeight: 1280,
-        sensorOrientation: 180,
-      );
-      expect(raw180.x, 720 - (50 + 300));
-      expect(raw180.y, 1280 - (80 + 500));
-      expect(raw180.width, 300);
-      expect(raw180.height, 500);
-    });
-
-    test('produces even-dimension NV21 payloads with zero PNG encoding unless captureDebugSnapshot is true', () async {
       const preprocessor = FramePreprocessor();
 
-      final fastResult = await preprocessor.process(_buildSyntheticYuvFrame());
-      final top = fastResult.topStrip!;
-      final botRaw = fastResult.bottomStripTriPass!.rawGray;
+      final clean = await preprocessor.preprocessCapturedPhoto(
+        _buildCapturedPhotoInput(outputDirectoryPath: tempDir.path),
+      );
+      expect(clean.isBlurry, isFalse);
+      expect(clean.hasGlare, isFalse);
+      expect(clean.sharpnessScore, greaterThan(kDefaultSharpnessThreshold));
+      expect(clean.croppedCardJpegPath, isNotNull);
+      expect(await File(clean.croppedCardJpegPath!).exists(), isTrue);
 
-      expect(top.encodedPngBytes, isNull);
-      expect(botRaw.encodedPngBytes, isNull);
-      expect(top.width.isEven, isTrue);
-      expect(top.height.isEven, isTrue);
+      final botRaw = clean.bottomStripTriPass!.rawGray;
       expect(botRaw.width.isEven, isTrue);
       expect(botRaw.height.isEven, isTrue);
-      expect(top.nv21Bytes?.length, top.width * top.height * 3 ~/ 2);
-      expect(top.grayBytes?.length, top.width * top.height);
       expect(botRaw.nv21Bytes?.length, botRaw.width * botRaw.height * 3 ~/ 2);
-      expect(botRaw.grayBytes?.length, botRaw.width * botRaw.height);
+      expect(botRaw.encodedPngBytes, isNull);
 
-      // Verify neutral chroma (0x80 == 128) in trailing UV section of NV21.
-      final ySize = botRaw.width * botRaw.height;
-      expect(botRaw.nv21Bytes![ySize], 128);
-      expect(botRaw.nv21Bytes!.last, 128);
-
-      // Deferred color JPEG still encodes cleanly when lock is triggered.
-      final jpeg = await FramePreprocessor.encodeCroppedCardJpeg(
-        fastResult.croppedCard!,
+      // Non-fatal blurry photo still produces ROIs & JPEG
+      final blurry = await preprocessor.preprocessCapturedPhoto(
+        _buildCapturedPhotoInput(flatBlur: true),
       );
-      expect(jpeg, isNotEmpty);
+      expect(blurry.isBlurry, isTrue);
+      expect(blurry.topStrip, isNotNull);
+      expect(blurry.bottomStripTriPass, isNotNull);
 
-      // On-demand debug snapshot attaches PNG bytes.
-      final snapshotResult = await preprocessor.process(
-        _buildSyntheticYuvFrame(captureDebugSnapshot: true),
+      // Non-fatal glared photo (>252 luminance across >30%) still produces ROIs
+      final glared = await preprocessor.preprocessCapturedPhoto(
+        _buildCapturedPhotoInput(darkLuma: 120, lightLuma: 255, checkerStep: 2),
       );
-      expect(snapshotResult.topStrip?.encodedPngBytes, isNotEmpty);
-      expect(snapshotResult.bottomStripTriPass?.rawGray.encodedPngBytes, isNotEmpty);
+      expect(glared.hasGlare, isTrue);
+      expect(glared.glareRatio, greaterThan(0.30));
+      expect(glared.bottomStripTriPass, isNotNull);
+
+      // On-demand debug PNGs encode cleanly when requested
+      final pngs = await FramePreprocessor.encodeDebugRoiPngs(
+        croppedCard: clean.croppedCard,
+        mode: ScanMode.raw,
+        topStrip: clean.topStrip,
+        roiTriPass: clean.bottomStripTriPass,
+      );
+      expect(pngs.keys, containsAll(['cropped_card.png', 'top_strip.png', 'bottom_strip_raw.png', 'bottom_strip_clahe.png', 'bottom_strip_inverted.png']));
     });
   });
 
-  group('CardScanPipeline Pass Execution', () {
-    test(
-      'exits after 2 concurrent OCR calls when bottomStrip Pass 1 matches',
-      () async {
-        final vision = _StubVisionEngine((callIdx, _) {
-          if (callIdx == 0) {
-            return const [
-              OcrTextBlock(
-                text: 'Charizard ex',
-                left: 0.1,
-                top: 0.2,
-                width: 0.4,
-                height: 0.4,
-              ),
-              OcrTextBlock(
-                text: 'HP 330',
-                left: 0.72,
-                top: 0.2,
-                width: 0.2,
-                height: 0.4,
-              ),
-            ];
-          }
+  group('CardScanPipeline Single-Shot & ScannerCubit', () {
+    test('Raw mode exits after Pass 1 (2 OCR calls) with ocr_raw sources', () async {
+      final vision = _StubVisionEngine((callIdx, _) {
+        if (callIdx == 0) {
           return const [
             OcrTextBlock(
-              text: 'G OBF EN 125/197',
-              left: 0.05,
-              top: 0.3,
-              width: 0.5,
-              height: 0.3,
-            ),
-          ];
-        });
-
-        final pipeline = CardScanPipeline(
-          preprocessor: const FramePreprocessor(),
-          visionEngine: vision,
-        );
-
-        final outcome = await pipeline.processFrame(_buildSyntheticYuvFrame());
-        expect(vision.ocrCallCount, 2);
-        expect(outcome.debugMetrics.activeBottomPass, 'raw');
-        expect(outcome.extractionResult?.cardName, 'Charizard ex');
-        expect(outcome.extractionResult?.collectorNumber, '125/197');
-        expect(outcome.extractionResult?.hp, 330);
-      },
-    );
-
-    test(
-      'falls back to inverted Pass 2 on dark ROI when Pass 1 misses',
-      () async {
-        final vision = _StubVisionEngine((callIdx, _) {
-          if (callIdx == 0) {
-            return const [
-              OcrTextBlock(
-                text: 'Umbreon VMAX',
-                left: 0.1,
-                top: 0.2,
-                width: 0.4,
-                height: 0.4,
-              ),
-              OcrTextBlock(
-                text: 'HP 310',
-                left: 0.72,
-                top: 0.2,
-                width: 0.2,
-                height: 0.4,
-              ),
-            ];
-          }
-          if (callIdx == 1) {
-            // Pass 1 (raw) yields noise
-            return const [
-              OcrTextBlock(
-                text: 'NOISE',
-                left: 0.1,
-                top: 0.3,
-                width: 0.2,
-                height: 0.2,
-              ),
-            ];
-          }
-          // Pass 2 (inverted for dark ROI mean luminance < 90) succeeds
-          return const [
-            OcrTextBlock(
-              text: 'E EVS EN 215/203',
-              left: 0.05,
-              top: 0.3,
-              width: 0.5,
-              height: 0.3,
-            ),
-          ];
-        });
-
-        final pipeline = CardScanPipeline(
-          preprocessor: const FramePreprocessor(),
-          visionEngine: vision,
-        );
-
-        // Dark ROI (mean luminance < 90)
-        final outcome = await pipeline.processFrame(
-          _buildSyntheticYuvFrame(darkY: 20, lightY: 110),
-        );
-        expect(vision.ocrCallCount, 3);
-        expect(outcome.debugMetrics.activeBottomPass, 'inverted');
-        expect(outcome.debugMetrics.ocrPasses, 3);
-        expect(outcome.debugMetrics.parsedName, 'Umbreon VMAX');
-        expect(outcome.debugMetrics.parsedNumber, '215/203');
-        expect(outcome.extractionResult?.collectorNumber, '215/203');
-        expect(outcome.extractionResult?.setCode, 'EVS');
-      },
-    );
-
-    test(
-      'skips fallback passes on unaligned frames with empty topStrip and reports stage telemetry',
-      () async {
-        final vision = _StubVisionEngine((_, _) => const []);
-        final pipeline = CardScanPipeline(
-          preprocessor: const FramePreprocessor(),
-          visionEngine: vision,
-        );
-
-        final outcome = await pipeline.processFrame(_buildSyntheticYuvFrame());
-        expect(vision.ocrCallCount, 2);
-        expect(outcome.debugMetrics.ocrPasses, 2);
-        expect(outcome.debugMetrics.prepMs, greaterThanOrEqualTo(0));
-        expect(outcome.debugMetrics.ocrMs, greaterThanOrEqualTo(0));
-        expect(outcome.debugMetrics.latencyMs, greaterThanOrEqualTo(0));
-        expect(outcome.debugMetrics.activeBottomPass, 'raw');
-      },
-    );
-
-    test(
-      'caps fallback to at most 1 pass per frame even when both passes miss',
-      () async {
-        final vision = _StubVisionEngine((callIdx, _) {
-          if (callIdx == 0) {
-            return const [
-              OcrTextBlock(
-                text: 'Pikachu',
-                left: 0.1,
-                top: 0.2,
-                width: 0.3,
-                height: 0.3,
-              ),
-              OcrTextBlock(
-                text: 'HP 60',
-                left: 0.7,
-                top: 0.2,
-                width: 0.2,
-                height: 0.3,
-              ),
-            ];
-          }
-          return const [
-            OcrTextBlock(
-              text: 'UNREADABLE',
+              text: 'Charizard ex',
               left: 0.1,
-              top: 0.3,
+              top: 0.2,
+              width: 0.4,
+              height: 0.4,
+            ),
+            OcrTextBlock(
+              text: 'HP 330',
+              left: 0.72,
+              top: 0.2,
               width: 0.2,
-              height: 0.2,
+              height: 0.4,
             ),
           ];
-        });
-        final pipeline = CardScanPipeline(
-          preprocessor: const FramePreprocessor(),
-          visionEngine: vision,
-        );
+        }
+        return const [
+          OcrTextBlock(
+            text: 'G OBF EN 125/197',
+            left: 0.05,
+            top: 0.3,
+            width: 0.5,
+            height: 0.3,
+          ),
+        ];
+      });
 
-        final outcome = await pipeline.processFrame(_buildSyntheticYuvFrame());
-        expect(vision.ocrCallCount, 3);
-        expect(outcome.debugMetrics.ocrPasses, 3);
-        expect(outcome.debugMetrics.activeBottomPass, 'clahe');
-      },
-    );
+      final pipeline = CardScanPipeline(
+        preprocessor: const FramePreprocessor(),
+        visionEngine: vision,
+      );
 
-    test(
-      'ScannerCubit encodes debug PNGs only on one-shot captureDebugSnapshotNextFrame',
-      () async {
-        final tempRoot = await Directory.systemTemp.createTemp('grail_cubit_test_');
-        addTearDown(() async {
-          if (await tempRoot.exists()) {
-            await tempRoot.delete(recursive: true);
-          }
-        });
+      final outcome = await pipeline.processCapturedPhoto(
+        _buildCapturedPhotoInput(),
+      );
+      expect(vision.ocrCallCount, 2);
+      expect(outcome.debugMetrics.ocrPasses, 2);
+      expect(outcome.debugMetrics.activeBottomPass, 'raw');
+      expect(outcome.extractedData.readyForValidation, isTrue);
+      expect(outcome.extractedData.extracted.cardName.value, 'Charizard ex');
+      expect(outcome.extractedData.extracted.cardName.source, 'ocr_raw');
+      expect(outcome.extractedData.extracted.collectorNumber.value, '125/197');
+      expect(outcome.extractedData.extracted.collectorNumber.source, 'ocr_raw');
+    });
 
-        final vision = _StubVisionEngine((callIdx, _) {
-          if (callIdx % 2 == 0) {
-            return const [
-              OcrTextBlock(
-                text: 'Pikachu',
-                left: 0.1,
-                top: 0.2,
-                width: 0.3,
-                height: 0.3,
-              ),
-              OcrTextBlock(
-                text: 'HP 60',
-                left: 0.7,
-                top: 0.2,
-                width: 0.2,
-                height: 0.3,
-              ),
-            ];
-          }
+    test('Raw mode runs Pass 2 & Pass 3 when Pass 1 & 2 miss collectorNumber', () async {
+      final vision = _StubVisionEngine((callIdx, _) {
+        if (callIdx == 0) {
+          return const [
+            OcrTextBlock(
+              text: 'Umbreon VMAX',
+              left: 0.1,
+              top: 0.2,
+              width: 0.4,
+              height: 0.4,
+            ),
+          ];
+        }
+        if (callIdx == 1 || callIdx == 2) {
           return const [
             OcrTextBlock(
               text: 'NOISE',
@@ -697,204 +483,238 @@ void main() {
               height: 0.2,
             ),
           ];
-        });
-
-        final cubit = ScannerCubit(
-          pipeline: CardScanPipeline(
-            preprocessor: const FramePreprocessor(),
-            visionEngine: vision,
+        }
+        return const [
+          OcrTextBlock(
+            text: 'E EVS EN 215/203',
+            left: 0.05,
+            top: 0.3,
+            width: 0.5,
+            height: 0.3,
           ),
-          consensusTracker: ScanConsensusTracker(),
-          minFrameInterval: Duration.zero,
-          hapticFeedback: () async {},
-          tempDirectoryProvider: () async => tempRoot,
-        );
-        addTearDown(cubit.close);
+        ];
+      });
 
-        cubit.setCameraReady(true);
-        cubit.toggleDebugOverlay();
-
-        // Normal frame with debug overlay open -> zero PNG capture
-        await cubit.processCameraFrame(_buildSyntheticYuvFrame);
-        expect(cubit.captureDebugSnapshotNextFrame, isFalse);
-        expect(cubit.state.savedDebugRoisPath, isNull);
-
-        // One-shot trigger -> next sharp frame writes PNGs and clears flag
-        cubit.saveDebugRois();
-        expect(cubit.captureDebugSnapshotNextFrame, isTrue);
-
-        await cubit.processCameraFrame(_buildSyntheticYuvFrame);
-        expect(cubit.captureDebugSnapshotNextFrame, isFalse);
-        expect(cubit.state.savedDebugRoisPath, isNotNull);
-        final savedDir = Directory(cubit.state.savedDebugRoisPath!);
-        expect(await savedDir.exists(), isTrue);
-        expect(
-          await File('${savedDir.path}/cropped_card.png').exists(),
-          isTrue,
-        );
-        expect(
-          await File('${savedDir.path}/top_strip.png').exists(),
-          isTrue,
-        );
-      },
-    );
-  });
-
-  group('ScanConsensusTracker & ExtractedCardData', () {
-    FrameExtractionResult makeRawFrame({
-      required String name,
-      required String number,
-      double sharpness = 120.0,
-      CroppedCardSnapshot? snapshot,
-      int? hp = 160,
-      String? setCode = 'MEW',
-      String? regMark = 'G',
-    }) {
-      return FrameExtractionResult(
-        mode: ScanMode.raw,
-        sharpnessScore: sharpness,
-        glareRatio: 0.02,
-        cardName: name,
-        collectorNumber: number,
-        hp: hp,
-        setCode: setCode,
-        regulationMark: regMark,
-        rawLines: [name, number],
-        croppedCard: snapshot,
-      );
-    }
-
-    test('merges 1-char cardName jitter, locks in 2 frames, and retains sharpest snapshot', () {
-      final tracker = ScanConsensusTracker();
-      final snap1 = CroppedCardSnapshot(
-        bgrBytes: Uint8List.fromList([1, 2, 3]),
-        width: 1,
-        height: 1,
-      );
-      final snap2 = CroppedCardSnapshot(
-        bgrBytes: Uint8List.fromList([4, 5, 6]),
-        width: 1,
-        height: 1,
+      final pipeline = CardScanPipeline(
+        preprocessor: const FramePreprocessor(),
+        visionEngine: vision,
       );
 
-      final d1 = tracker.recordFrame(
-        makeRawFrame(
-          name: 'Charizard ex',
-          number: '199/165',
-          sharpness: 180.0,
-          snapshot: snap1,
+      // Dark ROI tries inverted Pass 2 first, then clahe Pass 3 (4 total OCR calls).
+      final outcome = await pipeline.processCapturedPhoto(
+        _buildCapturedPhotoInput(darkLuma: 20, lightLuma: 100),
+      );
+      expect(vision.ocrCallCount, 4);
+      expect(outcome.debugMetrics.ocrPasses, 4);
+      expect(outcome.debugMetrics.activeBottomPass, 'clahe');
+      expect(outcome.extractedData.extracted.collectorNumber.value, '215/203');
+      expect(outcome.extractedData.extracted.collectorNumber.source, 'ocr_clahe');
+      expect(outcome.extractedData.extracted.setCode.value, 'EVS');
+    });
+
+    test('preserves blurry captures cleanly without aborting OCR', () async {
+      final vision = _StubVisionEngine((callIdx, _) {
+        if (callIdx == 0) {
+          return const [
+            OcrTextBlock(
+              text: 'Pikachu',
+              left: 0.1,
+              top: 0.2,
+              width: 0.4,
+              height: 0.4,
+            ),
+          ];
+        }
+        return const [
+          OcrTextBlock(
+            text: 'G SV1 EN 025/198',
+            left: 0.1,
+            top: 0.3,
+            width: 0.5,
+            height: 0.3,
+          ),
+        ];
+      });
+
+      final pipeline = CardScanPipeline(
+        preprocessor: const FramePreprocessor(),
+        visionEngine: vision,
+      );
+
+      final outcome = await pipeline.processCapturedPhoto(
+        _buildCapturedPhotoInput(flatBlur: true),
+      );
+      expect(outcome.extractedData.captureMetrics.isBlurry, isTrue);
+      expect(outcome.extractedData.readyForValidation, isFalse);
+      expect(outcome.extractedData.extracted.cardName.value, 'Pikachu');
+      expect(outcome.extractedData.extracted.collectorNumber.value, '025/198');
+    });
+
+    test('Graded mode merges barcode certNumber priority and CLAHE fallback', () async {
+      final vision = _StubVisionEngine(
+        (callIdx, _) {
+          if (callIdx == 0) {
+            return const [
+              OcrTextBlock(
+                text: 'PSA',
+                left: 0.72,
+                top: 0.08,
+                width: 0.20,
+                height: 0.14,
+              ),
+            ];
+          }
+          return const [
+            OcrTextBlock(
+              text: 'PSA',
+              left: 0.72,
+              top: 0.08,
+              width: 0.20,
+              height: 0.14,
+            ),
+            OcrTextBlock(
+              text: 'CHARIZARD EX',
+              left: 0.05,
+              top: 0.30,
+              width: 0.50,
+              height: 0.16,
+            ),
+            OcrTextBlock(
+              text: 'GEM MT 10',
+              left: 0.68,
+              top: 0.42,
+              width: 0.28,
+              height: 0.20,
+            ),
+          ];
+        },
+        barcodeHandler: (_) => const ['84210945'],
+      );
+
+      final pipeline = CardScanPipeline(
+        preprocessor: const FramePreprocessor(),
+        visionEngine: vision,
+      );
+
+      final outcome = await pipeline.processCapturedPhoto(
+        _buildCapturedPhotoInput(mode: ScanMode.graded),
+      );
+      expect(vision.ocrCallCount, 2);
+      expect(outcome.extractedData.graded?.grader.value, 'PSA');
+      expect(outcome.extractedData.graded?.grade.value, 'GEM MT 10');
+      expect(outcome.extractedData.graded?.certNumber.value, '84210945');
+      expect(outcome.extractedData.graded?.certNumber.source, 'barcode');
+      expect(outcome.extractedData.graded?.certFromBarcode, isTrue);
+      expect(outcome.extractedData.readyForValidation, isTrue);
+    });
+
+    test('ScannerCubit deletes temp photo file after capture and supports on-demand Save Debug ROIs', () async {
+      final tempRoot = await Directory.systemTemp.createTemp('grail_cubit_cap_');
+      addTearDown(() async {
+        if (await tempRoot.exists()) {
+          await tempRoot.delete(recursive: true);
+        }
+      });
+
+      final rawPhotoFile = File('${tempRoot.path}/camera_temp.jpg');
+      await rawPhotoFile.writeAsBytes(_buildSyntheticJpeg());
+
+      var hapticCount = 0;
+      final cubit = ScannerCubit(
+        pipeline: CardScanPipeline(
+          preprocessor: const FramePreprocessor(),
+          visionEngine: _StubVisionEngine((callIdx, _) {
+            if (callIdx == 0) {
+              return const [
+                OcrTextBlock(
+                  text: 'Pikachu',
+                  left: 0.1,
+                  top: 0.2,
+                  width: 0.3,
+                  height: 0.3,
+                ),
+              ];
+            }
+            return const [
+              OcrTextBlock(
+                text: 'G MEW EN 025/165',
+                left: 0.1,
+                top: 0.3,
+                width: 0.5,
+                height: 0.3,
+              ),
+            ];
+          }),
         ),
+        hapticFeedback: () async => hapticCount++,
+        tempDirectoryProvider: () async => tempRoot,
       );
-      expect(d1.isLocked, isFalse);
+      addTearDown(cubit.close);
 
-      // Minor 1-char OCR jitter ("Charizard cx") + trailing punctuation
-      final d2 = tracker.recordFrame(
-        makeRawFrame(
-          name: 'Charizard cx.',
-          number: '199/165',
-          sharpness: 135.0,
-          snapshot: snap2,
-        ),
+      cubit.setCameraReady(true);
+      await cubit.captureAndExtract(
+        photoPath: rawPhotoFile.path,
+        viewportSize: const Size(390, 844),
       );
-      expect(d2.isLocked, isTrue);
-      expect(d2.sharpestCroppedCard, snap1);
-      expect(d2.extractedData.readyForValidation, isTrue);
-      expect(d2.extractedData.extracted.cardName.value, 'Charizard ex');
-      expect(d2.extractedData.extracted.cardName.votes, 2);
-      expect(d2.extractedData.extracted.collectorNumber.value, '199/165');
+
+      expect(hapticCount, 1);
+      expect(await rawPhotoFile.exists(), isFalse);
+      expect(cubit.state.capturedData, isNotNull);
+      expect(cubit.state.capturedData!.croppedCardJpegPath, isNotNull);
+      expect(
+        await File(cubit.state.capturedData!.croppedCardJpegPath!).exists(),
+        isTrue,
+      );
+      expect(cubit.state.hasDebugSnapshots, isTrue);
+
+      await cubit.saveDebugRois();
+      expect(cubit.state.savedDebugRoisPath, isNotNull);
+      final savedDir = Directory(cubit.state.savedDebugRoisPath!);
+      expect(await File('${savedDir.path}/cropped_card.png').exists(), isTrue);
+      expect(await File('${savedDir.path}/top_strip.png').exists(), isTrue);
+
+      cubit.retakeCapture();
+      expect(cubit.state.capturedData, isNull);
     });
 
-    test('fast-locks when collectorNumber (>=2) and HP (>=2) stabilize with any name', () {
-      final tracker = ScanConsensusTracker();
-      tracker.recordFrame(
-        makeRawFrame(name: 'Gholdengo ex', number: '139/182', hp: 260),
-      );
-      final d2 = tracker.recordFrame(
-        makeRawFrame(name: 'Gholdengo', number: '139/182', hp: 260),
-      );
-
-      expect(d2.isLocked, isTrue);
-      expect(d2.extractedData.extracted.collectorNumber.value, '139/182');
-      expect(d2.extractedData.extracted.hp.value, 260);
-    });
-
-    test(
-      'resolves character-by-character majority voting on same-length numbers',
-      () {
-        final tracker = ScanConsensusTracker();
-        tracker.recordFrame(
-          makeRawFrame(name: 'Charizard ex', number: '199/16S'),
-        );
-        tracker.recordFrame(makeRawFrame(name: 'Gholdengo', number: '19S/165'));
-        tracker.recordFrame(
-          makeRawFrame(name: 'Charizard ex', number: 'I99/165'),
-        );
-        final d4 = tracker.recordFrame(
-          makeRawFrame(name: 'Charizard ex', number: '199/l65'),
-        );
-
-        expect(d4.isLocked, isTrue);
-        expect(d4.extractedData.extracted.collectorNumber.value, '199/165');
-        expect(d4.extractedData.extracted.cardName.value, 'Charizard ex');
-      },
-    );
-
-    test(
-      'locks graded slab in 2 frames with grader + grade + barcode certNumber',
-      () {
-        final tracker = ScanConsensusTracker();
-        const f1 = FrameExtractionResult(
-          mode: ScanMode.graded,
-          sharpnessScore: 95.0,
-          glareRatio: 0.02,
-          grader: 'PSA',
-          grade: 'GEM MT 10',
-          certNumber: '84210945',
-          certFromBarcode: true,
-        );
-        expect(tracker.recordFrame(f1).isLocked, isFalse);
-        final d2 = tracker.recordFrame(f1);
-        expect(d2.isLocked, isTrue);
-        expect(d2.extractedData.graded?.certFromBarcode, isTrue);
-      },
-    );
-
-    test('rejects noisy unstabilized frames', () {
-      final tracker = ScanConsensusTracker();
-      final noisyFrames = [
-        makeRawFrame(name: 'Pikachu', number: '025/198', hp: 40),
-        makeRawFrame(name: 'Raichu', number: '026/198', hp: 90),
-        makeRawFrame(name: 'Charmander', number: '004/198', hp: 50),
-        makeRawFrame(name: 'Squirtle', number: '007/198', hp: 60),
-      ];
-
-      for (final frame in noisyFrames) {
-        final decision = tracker.recordFrame(frame);
-        expect(decision.isLocked, isFalse);
-        expect(decision.extractedData.readyForValidation, isFalse);
-      }
-    });
-
-    test('serializes ExtractedCardData.toJson() schema cleanly', () {
+    test('serializes single-shot ExtractedCardData.toJson() schema cleanly', () {
       const data = ExtractedCardData(
         mode: ScanMode.graded,
         readyForValidation: true,
         captureMetrics: CaptureMetrics(
-          framesEvaluated: 4,
           sharpnessScore: 142.5,
           glareRatio: 0.032,
+          isBlurry: false,
+          hasGlare: false,
+          prepMs: 28,
+          ocrMs: 84,
+          totalMs: 112,
+          ocrPassesUsed: 2,
         ),
         extracted: ExtractedFieldsPayload(
-          cardName: ExtractedField<String>(value: 'CHARIZARD EX', votes: 4),
-          collectorNumber: ExtractedField<String>(value: '125', votes: 3),
-          setCode: ExtractedField<String>(value: 'OBF', votes: 3),
-          regulationMark: ExtractedField<String>(value: 'G', votes: 2),
-          hp: ExtractedField<int>(value: 330, votes: 3),
+          cardName: ExtractedField<String>(
+            value: 'CHARIZARD EX',
+            source: 'ocr_clahe',
+          ),
+          collectorNumber: ExtractedField<String>(
+            value: '125',
+            source: 'ocr_clahe',
+          ),
+          setCode: ExtractedField<String>(
+            value: 'OBF',
+            source: 'ocr_clahe',
+          ),
         ),
         graded: GradedExtractionData(
-          grader: ExtractedField<String>(value: 'PSA', votes: 4),
-          grade: ExtractedField<String>(value: 'GEM MT 10', votes: 3),
-          certNumber: ExtractedField<String>(value: '84210945', votes: 4),
+          grader: ExtractedField<String>(value: 'PSA', source: 'ocr_raw'),
+          grade: ExtractedField<String>(
+            value: 'GEM MT 10',
+            source: 'ocr_clahe',
+          ),
+          certNumber: ExtractedField<String>(
+            value: '84210945',
+            source: 'barcode',
+          ),
           certFromBarcode: true,
           releaseYear: 2023,
           setLine: '2023 POKEMON OBF EN',
@@ -907,12 +727,18 @@ void main() {
       expect(json['mode'], 'graded');
       expect(json['readyForValidation'], isTrue);
       expect(json['croppedCardJpegPath'], '/tmp/grail_card_123.jpg');
-      expect(json['rawLines'], ['PSA', 'CHARIZARD EX', '#125']);
 
       final metrics = json['captureMetrics']! as Map<String, Object?>;
-      expect(metrics['framesEvaluated'], 4);
       expect(metrics['sharpnessScore'], 142.5);
-      expect(metrics['glareRatio'], 0.032);
+      expect(metrics['prepMs'], 28);
+      expect(metrics['ocrMs'], 84);
+      expect(metrics['totalMs'], 112);
+      expect(metrics['ocrPassesUsed'], 2);
+
+      final extracted = json['extracted']! as Map<String, Object?>;
+      final nameJson = extracted['cardName']! as Map<String, Object?>;
+      expect(nameJson['value'], 'CHARIZARD EX');
+      expect(nameJson['source'], 'ocr_clahe');
 
       final graded = json['graded']! as Map<String, Object?>;
       expect(graded['certSource'], 'barcode');

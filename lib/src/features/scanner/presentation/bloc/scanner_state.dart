@@ -9,11 +9,10 @@ class ScannerState {
     this.isCameraReady = false,
     this.isFlashOn = false,
     this.showDebugOverlay = false,
-    this.isProcessingFrame = false,
+    this.isCapturing = false,
     this.debugMetrics = const ScannerDebugMetrics(),
-    this.lockedData,
+    this.capturedData,
     this.selectedFinish = CardFinish.normal,
-    this.consensusReason = '',
     this.nonBlockingHint,
     this.savedDebugRoisPath,
     this.hasDebugSnapshots = false,
@@ -24,29 +23,27 @@ class ScannerState {
   final bool isCameraReady;
   final bool isFlashOn;
   final bool showDebugOverlay;
-  final bool isProcessingFrame;
+  final bool isCapturing;
   final ScannerDebugMetrics debugMetrics;
-  final ExtractedCardData? lockedData;
+  final ExtractedCardData? capturedData;
   final CardFinish selectedFinish;
-  final String consensusReason;
   final String? nonBlockingHint;
   final String? savedDebugRoisPath;
   final bool hasDebugSnapshots;
   final ScannerFailure? failure;
 
-  bool get isLocked => lockedData != null;
+  bool get isLocked => capturedData != null;
 
   ScannerState copyWith({
     ScanMode? mode,
     bool? isCameraReady,
     bool? isFlashOn,
     bool? showDebugOverlay,
-    bool? isProcessingFrame,
+    bool? isCapturing,
     ScannerDebugMetrics? debugMetrics,
-    ExtractedCardData? lockedData,
-    bool clearLockedData = false,
+    ExtractedCardData? capturedData,
+    bool clearCapturedData = false,
     CardFinish? selectedFinish,
-    String? consensusReason,
     String? nonBlockingHint,
     bool clearNonBlockingHint = false,
     String? savedDebugRoisPath,
@@ -60,11 +57,11 @@ class ScannerState {
       isCameraReady: isCameraReady ?? this.isCameraReady,
       isFlashOn: isFlashOn ?? this.isFlashOn,
       showDebugOverlay: showDebugOverlay ?? this.showDebugOverlay,
-      isProcessingFrame: isProcessingFrame ?? this.isProcessingFrame,
+      isCapturing: isCapturing ?? this.isCapturing,
       debugMetrics: debugMetrics ?? this.debugMetrics,
-      lockedData: clearLockedData ? null : (lockedData ?? this.lockedData),
+      capturedData:
+          clearCapturedData ? null : (capturedData ?? this.capturedData),
       selectedFinish: selectedFinish ?? this.selectedFinish,
-      consensusReason: consensusReason ?? this.consensusReason,
       nonBlockingHint: clearNonBlockingHint
           ? null
           : (nonBlockingHint ?? this.nonBlockingHint),

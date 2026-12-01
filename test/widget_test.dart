@@ -1,12 +1,51 @@
-import 'package:flutter/material.dart';
-import 'package:flutter_test/flutter_test.dart';
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter/material.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:grail_ocr/src/features/scanner/data/vision/frame_preprocessor.dart';
 import 'package:grail_ocr/src/features/scanner/domain/entities/extracted_card_data.dart';
+import 'package:grail_ocr/src/features/scanner/domain/entities/ocr_text_block.dart';
 import 'package:grail_ocr/src/features/scanner/domain/entities/scan_mode.dart';
 import 'package:grail_ocr/src/features/scanner/domain/entities/scanner_debug_metrics.dart';
+import 'package:grail_ocr/src/features/scanner/domain/services/card_scan_pipeline.dart';
+import 'package:grail_ocr/src/features/scanner/domain/services/on_device_vision_engine.dart';
+import 'package:grail_ocr/src/features/scanner/presentation/bloc/scanner_cubit.dart';
+import 'package:grail_ocr/src/features/scanner/presentation/bloc/scanner_state.dart';
 import 'package:grail_ocr/src/features/scanner/presentation/widgets/debug_metrics_overlay.dart';
 import 'package:grail_ocr/src/features/scanner/presentation/widgets/match_confirmation_sheet.dart';
 import 'package:grail_ocr/src/features/scanner/presentation/widgets/viewfinder_overlay.dart';
+
+class _DelayedFakePipeline extends CardScanPipeline {
+  _DelayedFakePipeline(this.completer)
+      : super(
+          preprocessor: const FramePreprocessor(),
+          visionEngine: _NoopVisionEngine(),
+        );
+
+  final Completer<CapturePipelineOutcome> completer;
+
+  @override
+  Future<CapturePipelineOutcome> processCapturedPhoto(
+    CapturedPhotoInput input,
+  ) =>
+      completer.future;
+}
+
+class _NoopVisionEngine implements OnDeviceVisionEngine {
+  @override
+  Future<List<String>> detectBarcodes(VisionImagePayload image) async =>
+      const [];
+
+  @override
+  Future<void> dispose() async {}
+
+  @override
+  Future<List<OcrTextBlock>> recognizeText(VisionImagePayload image) async =>
+      const [];
+}
 
 void main() {
   testWidgets('ViewfinderOverlay renders in raw and graded modes', (tester) async {
@@ -29,32 +68,38 @@ void main() {
     expect(find.byType(ViewfinderOverlay), findsOneWidget);
   });
 
-  testWidgets('MatchConfirmationSheet renders ExtractedCardData, votes, and JSON toggle', (
+  testWidgets('MatchConfirmationSheet supports inline edits, warning banner, JSON preview, Retake, and Confirm', (
     tester,
   ) async {
     CardFinish selected = CardFinish.normal;
-    var scanNextTapped = false;
+    var retakeTapped = false;
+    ExtractedCardData? confirmedData;
 
     const data = ExtractedCardData(
-      mode: ScanMode.graded,
-      readyForValidation: true,
+      mode: ScanMode.raw,
+      readyForValidation: false,
       captureMetrics: CaptureMetrics(
-        framesEvaluated: 4,
-        sharpnessScore: 145.2,
-        glareRatio: 0.021,
+        sharpnessScore: 32.0,
+        glareRatio: 0.34,
+        isBlurry: true,
+        hasGlare: true,
+        prepMs: 22,
+        ocrMs: 95,
+        totalMs: 117,
+        ocrPassesUsed: 3,
       ),
       extracted: ExtractedFieldsPayload(
-        cardName: ExtractedField<String>(value: 'Charizard ex', votes: 4),
-        collectorNumber: ExtractedField<String>(value: '125/197', votes: 4),
-        setCode: ExtractedField<String>(value: 'OBF', votes: 3),
-        regulationMark: ExtractedField<String>(value: 'G', votes: 3),
-        hp: ExtractedField<int>(value: 330, votes: 4),
-      ),
-      graded: GradedExtractionData(
-        grader: ExtractedField<String>(value: 'PSA', votes: 4),
-        grade: ExtractedField<String>(value: 'GEM MT 10', votes: 4),
-        certNumber: ExtractedField<String>(value: '84210945', votes: 4),
-        certFromBarcode: true,
+        cardName: ExtractedField<String>(
+          value: 'Charizard ex',
+          source: 'ocr_raw',
+        ),
+        collectorNumber: ExtractedField<String>(
+          value: '125/197',
+          source: 'ocr_clahe',
+        ),
+        setCode: ExtractedField<String>(value: 'OBF', source: 'ocr_clahe'),
+        regulationMark: ExtractedField<String>(value: 'G', source: 'ocr_clahe'),
+        hp: ExtractedField<int>(value: 330, source: 'ocr_raw'),
       ),
       croppedCardJpegPath: '/tmp/grail_card_1.jpg',
     );
@@ -66,30 +111,43 @@ void main() {
             data: data,
             selectedFinish: selected,
             onSelectFinish: (finish) => selected = finish,
-            onScanNext: () => scanNextTapped = true,
+            onRetake: () => retakeTapped = true,
+            onConfirm: (updated) => confirmedData = updated,
           ),
         ),
       ),
     );
 
-    expect(find.text('Charizard ex'), findsOneWidget);
-    expect(find.textContaining('PSA'), findsOneWidget);
-    expect(find.textContaining('84210945'), findsOneWidget);
-    expect(find.text('Preview JSON'), findsOneWidget);
+    expect(find.textContaining('Blur detected'), findsOneWidget);
+    expect(find.textContaining('Glare detected'), findsOneWidget);
+
+    // Inline-edit Collector # from 125/197 -> 126/197
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '125/197'),
+      '126/197',
+    );
+    await tester.pump();
 
     await tester.tap(find.text('Preview JSON'));
     await tester.pump();
     expect(find.text('Hide JSON'), findsOneWidget);
-    expect(find.textContaining('"readyForValidation": true'), findsOneWidget);
+    expect(find.textContaining('"source": "manual_edit"'), findsOneWidget);
+    expect(find.textContaining('"value": "126/197"'), findsOneWidget);
 
     await tester.tap(find.text('Reverse Holo'));
     expect(selected, CardFinish.reverseHolo);
 
-    await tester.tap(find.text('Scan Next Card'));
-    expect(scanNextTapped, isTrue);
+    await tester.tap(find.text('Retake'));
+    expect(retakeTapped, isTrue);
+
+    await tester.tap(find.text('Confirm'));
+    expect(confirmedData, isNotNull);
+    expect(confirmedData!.extracted.collectorNumber.value, '126/197');
+    expect(confirmedData!.extracted.collectorNumber.source, 'manual_edit');
+    expect(confirmedData!.readyForValidation, isTrue);
   });
 
-  testWidgets('DebugMetricsOverlay shows glare, bottom pass, and Save Debug ROIs button', (
+  testWidgets('DebugMetricsOverlay displays timing breakdown, parsed fields, and Save Debug ROIs button', (
     tester,
   ) async {
     var saveTapped = false;
@@ -107,17 +165,8 @@ void main() {
               prepMs: 12,
               ocrMs: 30,
               ocrPasses: 2,
-              fieldVotes: [
-                FieldVoteProgress(
-                  label: 'Name',
-                  bestValue: 'Charizard ex',
-                  votes: 2,
-                  windowSize: 2,
-                ),
-              ],
-              latencyMs: 42,
+              totalMs: 42,
             ),
-            consensusReason: 'Votes: name=2/2, #=2/2',
             hasDebugSnapshots: true,
             savedDebugRoisPath: '/tmp/grail_debug_rois_1',
             onSaveDebugRois: () => saveTapped = true,
@@ -127,13 +176,125 @@ void main() {
     );
 
     expect(find.textContaining('Glare: 3.5%'), findsOneWidget);
-    expect(find.textContaining('Timing: prep 12ms | ocr 30ms (2p) | total 42ms'), findsOneWidget);
-    expect(find.textContaining('Parsed: name=Charizard ex | #=125/197'), findsOneWidget);
-    expect(find.textContaining('Bottom pass: clahe'), findsOneWidget);
+    expect(
+      find.textContaining('Timing: prep 12ms | ocr 30ms (2p) | total 42ms | pass: clahe'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('Parsed: name=Charizard ex | #=125/197'),
+      findsOneWidget,
+    );
     expect(find.text('Save Debug ROIs'), findsOneWidget);
     expect(find.textContaining('/tmp/grail_debug_rois_1'), findsOneWidget);
 
     await tester.tap(find.text('Save Debug ROIs'));
     expect(saveTapped, isTrue);
+  });
+
+  testWidgets('Capture button transitions through Extracting state to MatchConfirmationSheet', (
+    tester,
+  ) async {
+    final completer = Completer<CapturePipelineOutcome>();
+    final tempDir = Directory.systemTemp.createTempSync('grail_widget_cap_');
+    addTearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+    final photoFile = File('${tempDir.path}/raw.jpg')
+      ..writeAsBytesSync([1, 2, 3]);
+
+    final cubit = ScannerCubit(
+      pipeline: _DelayedFakePipeline(completer),
+      hapticFeedback: () async {},
+      tempDirectoryProvider: () async => tempDir,
+    );
+    addTearDown(cubit.close);
+    cubit.setCameraReady(true);
+
+    Future<void>? pendingCapture;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: BlocProvider<ScannerCubit>.value(
+            value: cubit,
+            child: BlocBuilder<ScannerCubit, ScannerState>(
+              builder: (context, state) {
+                if (state.capturedData != null) {
+                  return MatchConfirmationSheet(
+                    data: state.capturedData!,
+                    selectedFinish: state.selectedFinish,
+                    onSelectFinish: cubit.selectFinish,
+                    onRetake: cubit.retakeCapture,
+                    onConfirm: cubit.confirmCapture,
+                  );
+                }
+                return Center(
+                  child: FilledButton(
+                    onPressed: state.isCameraReady && !state.isCapturing
+                        ? () {
+                            pendingCapture = cubit.captureAndExtract(
+                              photoPath: photoFile.path,
+                              viewportSize: const Size(390, 844),
+                            );
+                          }
+                        : null,
+                    child: Text(state.isCapturing ? 'Extracting...' : 'Capture'),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('Capture'), findsOneWidget);
+    await tester.tap(find.text('Capture'));
+    await tester.pump();
+    expect(find.text('Extracting...'), findsOneWidget);
+
+    completer.complete(
+      CapturePipelineOutcome(
+        extractedData: const ExtractedCardData(
+          mode: ScanMode.raw,
+          readyForValidation: true,
+          captureMetrics: CaptureMetrics(
+            sharpnessScore: 95.0,
+            glareRatio: 0.04,
+            prepMs: 20,
+            ocrMs: 60,
+            totalMs: 80,
+            ocrPassesUsed: 2,
+          ),
+          extracted: ExtractedFieldsPayload(
+            cardName: ExtractedField<String>(
+              value: 'Gholdengo ex',
+              source: 'ocr_raw',
+            ),
+            collectorNumber: ExtractedField<String>(
+              value: '139/182',
+              source: 'ocr_raw',
+            ),
+          ),
+        ),
+        debugMetrics: const ScannerDebugMetrics(),
+        debugSource: CaptureDebugSource(
+          mode: ScanMode.raw,
+          croppedCard: CroppedCardSnapshot(
+            bgrBytes: Uint8List.fromList([0, 0, 0]),
+            width: 1,
+            height: 1,
+          ),
+        ),
+      ),
+    );
+    await pendingCapture;
+    await tester.pumpAndSettle();
+
+    expect(find.byType(MatchConfirmationSheet), findsOneWidget);
+    expect(find.widgetWithText(TextFormField, 'Gholdengo ex'), findsOneWidget);
+    expect(find.widgetWithText(TextFormField, '139/182'), findsOneWidget);
   });
 }
