@@ -50,6 +50,7 @@ dev_dependencies:
 hooks:
   user_defines:
     dartcv4:
+      prefer_android_cmake: true
       include_modules:
         - imgcodecs
         - imgproc

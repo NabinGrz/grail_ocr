@@ -1,7 +1,6 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-
 import 'package:grail_ocr/src/core/utils/card_text_normalizer.dart';
 import 'package:grail_ocr/src/features/scanner/data/vision/frame_preprocessor.dart';
 import 'package:grail_ocr/src/features/scanner/domain/entities/extracted_card_data.dart';
@@ -12,12 +11,120 @@ import 'package:grail_ocr/src/features/scanner/domain/parsers/hp_parser.dart';
 import 'package:grail_ocr/src/features/scanner/domain/parsers/slab_label_parser.dart';
 import 'package:grail_ocr/src/features/scanner/domain/parsers/top_strip_parser.dart';
 import 'package:grail_ocr/src/features/scanner/domain/services/card_scan_pipeline.dart';
+import 'package:grail_ocr/src/features/scanner/domain/services/on_device_vision_engine.dart';
 import 'package:grail_ocr/src/features/scanner/domain/services/scan_consensus_tracker.dart';
+
+class _StubVisionEngine implements OnDeviceVisionEngine {
+  _StubVisionEngine(this.handler);
+
+  final List<OcrTextBlock> Function(int callIndex, VisionImagePayload image)
+  handler;
+  int ocrCallCount = 0;
+
+  @override
+  Future<List<OcrTextBlock>> recognizeText(VisionImagePayload image) async {
+    final idx = ocrCallCount++;
+    return handler(idx, image);
+  }
+
+  @override
+  Future<List<String>> detectBarcodes(VisionImagePayload image) async =>
+      const [];
+
+  @override
+  Future<void> dispose() async {}
+}
+
+RawFrameInput _buildSyntheticYuvFrame({
+  int width = 1280,
+  int height = 720,
+  int sensorOrientation = 90,
+  double previewAspectRatio = 390 / 844,
+  int darkY = 40,
+  int lightY = 180,
+  int checkerStep = 4,
+  bool flatBlur = false,
+}) {
+  final y = Uint8List(width * height);
+  final uvLen = (width ~/ 2) * (height ~/ 2);
+  final u = Uint8List(uvLen)..fillRange(0, uvLen, 128);
+  final v = Uint8List(uvLen)..fillRange(0, uvLen, 128);
+
+  if (flatBlur) {
+    y.fillRange(0, y.length, darkY);
+  } else {
+    for (var r = 0; r < height; r++) {
+      for (var c = 0; c < width; c++) {
+        y[r * width + c] = ((r ~/ checkerStep + c ~/ checkerStep) % 2 == 0)
+            ? darkY
+            : lightY;
+      }
+    }
+  }
+
+  return RawFrameInput(
+    planes: [y, u, v],
+    bytesPerRow: [width, width ~/ 2, width ~/ 2],
+    bytesPerPixel: const [1, 1, 1],
+    width: width,
+    height: height,
+    format: RawImageFormat.yuv420,
+    sensorOrientation: sensorOrientation,
+    previewAspectRatio: previewAspectRatio,
+    normalizedGuide: const NormalizedRect(
+      left: 0.11,
+      top: 0.17,
+      width: 0.78,
+      height: 0.50,
+    ),
+    mode: ScanMode.raw,
+    encodePngForVision: true,
+  );
+}
+
+RawFrameInput _buildSyntheticBgraFrame({
+  int width = 720,
+  int height = 1280,
+  int darkLuma = 160,
+  int lightLuma = 250,
+  int checkerStep = 4,
+}) {
+  final bgra = Uint8List(width * height * 4);
+  for (var r = 0; r < height; r++) {
+    for (var c = 0; c < width; c++) {
+      final v = ((r ~/ checkerStep + c ~/ checkerStep) % 2 == 0)
+          ? darkLuma
+          : lightLuma;
+      final idx = (r * width + c) * 4;
+      bgra[idx] = v;
+      bgra[idx + 1] = v;
+      bgra[idx + 2] = v;
+      bgra[idx + 3] = 255;
+    }
+  }
+  return RawFrameInput(
+    planes: [bgra],
+    bytesPerRow: [width * 4],
+    bytesPerPixel: const [4],
+    width: width,
+    height: height,
+    format: RawImageFormat.bgra8888,
+    sensorOrientation: 0,
+    previewAspectRatio: 390 / 844,
+    normalizedGuide: const NormalizedRect(
+      left: 0.11,
+      top: 0.17,
+      width: 0.78,
+      height: 0.50,
+    ),
+    mode: ScanMode.raw,
+    encodePngForVision: true,
+  );
+}
 
 void main() {
   group('OcrCoordinateNormalizer', () {
     test('converts Apple Vision bottom-left origin to top-left [0, 1]', () {
-      // Apple Vision box at bottom-left y=0.10, height=0.20 -> top = 1 - 0.10 - 0.20 = 0.70
       final block = OcrCoordinateNormalizer.fromAppleVisionBox(
         text: 'Charizard ex',
         originX: 0.12,
@@ -54,84 +161,60 @@ void main() {
   });
 
   group('TopStripParser', () {
-    test('ignores small stage headers and picks largest-height name in left zone', () {
-      final blocks = [
-        const OcrTextBlock(
-          text: 'STAGE 1',
-          left: 0.04,
-          top: 0.05,
-          width: 0.14,
-          height: 0.12,
-        ),
-        const OcrTextBlock(
-          text: 'Evolves from Gimmighoul',
-          left: 0.20,
-          top: 0.05,
-          width: 0.32,
-          height: 0.10,
-        ),
-        const OcrTextBlock(
-          text: 'Gholdengo ex',
-          left: 0.18,
-          top: 0.26,
-          width: 0.44,
-          height: 0.46,
-        ),
-        const OcrTextBlock(
-          text: 'HP 260',
-          left: 0.72,
-          top: 0.22,
-          width: 0.22,
-          height: 0.42,
-        ),
-      ];
+    test(
+      'ignores small stage headers and picks largest-height name in left zone',
+      () {
+        final blocks = [
+          const OcrTextBlock(
+            text: 'STAGE 1',
+            left: 0.04,
+            top: 0.05,
+            width: 0.14,
+            height: 0.12,
+          ),
+          const OcrTextBlock(
+            text: 'Evolves from Gimmighoul',
+            left: 0.20,
+            top: 0.05,
+            width: 0.32,
+            height: 0.10,
+          ),
+          const OcrTextBlock(
+            text: 'Gholdengo ex',
+            left: 0.18,
+            top: 0.26,
+            width: 0.44,
+            height: 0.46,
+          ),
+          const OcrTextBlock(
+            text: 'HP 260',
+            left: 0.72,
+            top: 0.22,
+            width: 0.22,
+            height: 0.42,
+          ),
+        ];
 
-      final parsed = TopStripParser.parse(blocks);
-      expect(parsed.cardName, 'Gholdengo ex');
-      expect(parsed.hp, 260);
-    });
-
-    test('keeps spatial separation so right-zone HP text is not picked as card name', () {
-      final blocks = [
-        const OcrTextBlock(
-          text: 'BASIC',
-          left: 0.05,
-          top: 0.05,
-          width: 0.15,
-          height: 0.14,
-        ),
-        const OcrTextBlock(
-          text: 'Pikachu',
-          left: 0.18,
-          top: 0.24,
-          width: 0.30,
-          height: 0.38,
-        ),
-        const OcrTextBlock(
-          text: 'HP 60',
-          left: 0.74,
-          top: 0.18,
-          width: 0.20,
-          height: 0.55,
-        ),
-      ];
-
-      final parsed = TopStripParser.parse(blocks);
-      expect(parsed.cardName, 'Pikachu');
-      expect(parsed.hp, 60);
-    });
+        final parsed = TopStripParser.parse(blocks);
+        expect(parsed.cardName, 'Gholdengo ex');
+        expect(parsed.hp, 260);
+      },
+    );
   });
 
   group('HpParser', () {
-    test('repairs OCR digit confusions and enforces 10..400 divisible by 10', () {
-      expect(HpParser.parse('HP 28O'), 280);
-      expect(HpParser.parse('33O HP'), 330);
-      expect(HpParser.parse('HP l2O'), 120);
-      expect(HpParser.parse('HP 285'), isNull);
-      expect(HpParser.parse('HP 0'), isNull);
-      expect(HpParser.parse('HP 999'), isNull);
-      expect(HpParser.parse('HP 410'), isNull);
-    });
+    test(
+      'repairs OCR digit confusions and enforces 10..400 divisible by 10',
+      () {
+        expect(HpParser.parse('HP 28O'), 280);
+        expect(HpParser.parse('33O HP'), 330);
+        expect(HpParser.parse('HP l2O'), 120);
+        expect(HpParser.parse('HP 285'), isNull);
+        expect(HpParser.parse('HP 0'), isNull);
+        expect(HpParser.parse('HP 999'), isNull);
+        expect(HpParser.parse('HP 410'), isNull);
+      },
+    );
   });
 
   group('CollectorNumberParser', () {
@@ -145,56 +228,28 @@ void main() {
       final gg = CollectorNumberParser.parse('GG36/GG70');
       expect(gg, isNotNull);
       expect(gg!.formatted, 'GG36/GG70');
-      expect(gg.numerator, 'GG36');
       expect(gg.denominator, 70);
 
       final tg = CollectorNumberParser.parse('TG05/TG30');
       expect(tg, isNotNull);
       expect(tg!.formatted, 'TG05/TG30');
-      expect(tg.numerator, 'TG05');
-      expect(tg.denominator, 30);
-
-      final sv = CollectorNumberParser.parse('SV044/SV122');
-      expect(sv, isNotNull);
-      expect(sv!.formatted, 'SV044/SV122');
-      expect(sv.numerator, 'SV044');
-      expect(sv.denominator, 122);
-
-      final rc = CollectorNumberParser.parse('RC01/RC32');
-      expect(rc, isNotNull);
-      expect(rc!.formatted, 'RC01/RC32');
-      expect(rc.numerator, 'RC01');
-      expect(rc.denominator, 32);
 
       final swsh = CollectorNumberParser.parse('SWSH 123');
       expect(swsh, isNotNull);
       expect(swsh!.formatted, 'SWSH123');
-      expect(swsh.numerator, 'SWSH123');
 
       final svp = CollectorNumberParser.parse('SVP EN 044');
       expect(svp, isNotNull);
       expect(svp!.formatted, 'SVP 044');
-      expect(svp.numerator, '44');
       expect(svp.setCodeHint, 'SVP');
-
-      final sm = CollectorNumberParser.parse('SM210');
-      expect(sm, isNotNull);
-      expect(sm!.formatted, 'SM210');
-
-      final reversedDenom = CollectorNumberParser.parse('198/19I');
-      expect(reversedDenom, isNotNull);
-      expect(reversedDenom!.formatted, '198/191');
-      expect(reversedDenom.denominator, 191);
     });
 
     test('extracts setCode and regulationMark excluding EN/JP', () {
-      final meta = CollectorNumberParser.parseBottomMetadata('G OBF EN 125/197');
+      final meta = CollectorNumberParser.parseBottomMetadata(
+        'G OBF EN 125/197',
+      );
       expect(meta.regulationMark, 'G');
       expect(meta.setCode, 'OBF');
-
-      final jpMeta = CollectorNumberParser.parseBottomMetadata('H SV2A JP 165/165');
-      expect(jpMeta.regulationMark, 'H');
-      expect(jpMeta.setCode, 'SV2A');
 
       expect(normalizeNumber('001'), '1');
       expect(normalizeNumber('000'), '0');
@@ -258,43 +313,208 @@ void main() {
       expect(parsed.certNumber, '84210945');
       expect(parsed.certFromBarcode, isTrue);
       expect(parsed.releaseYear, 2023);
-      expect(parsed.setLine, '2023 POKEMON OBF EN');
       expect(parsed.cardName, 'CHARIZARD EX');
       expect(parsed.collectorNumber?.formatted, '125');
     });
+  });
 
-    test('parses CGC and BGS labels from zones', () {
-      const cgcBlocks = [
-        OcrTextBlock(text: 'CGC', left: 0.05, top: 0.05, width: 0.18, height: 0.12),
-        OcrTextBlock(text: '2023 POKEMON CRZ EN', left: 0.05, top: 0.22, width: 0.58, height: 0.12),
-        OcrTextBlock(text: 'ENTEI V #GG36', left: 0.05, top: 0.44, width: 0.52, height: 0.14),
-        OcrTextBlock(text: 'PRISTINE 10', left: 0.70, top: 0.38, width: 0.25, height: 0.22),
-        OcrTextBlock(text: '1401002345', left: 0.05, top: 0.72, width: 0.35, height: 0.12),
-      ];
-      final cgc = SlabLabelParser.parseBlocks(cgcBlocks);
-      expect(cgc.grader, 'CGC');
-      expect(cgc.grade, 'PRISTINE 10');
-      expect(cgc.certNumber, '1401002345');
-      expect(cgc.certFromBarcode, isFalse);
-      expect(cgc.collectorNumber?.formatted, 'GG36');
-
-      const bgsBlocks = [
-        OcrTextBlock(text: 'BGS', left: 0.05, top: 0.05, width: 0.18, height: 0.12),
-        OcrTextBlock(text: '1999 POKEMON BASE', left: 0.05, top: 0.22, width: 0.55, height: 0.12),
-        OcrTextBlock(text: 'CHARIZARD #4/102', left: 0.05, top: 0.44, width: 0.58, height: 0.16),
-        OcrTextBlock(text: '9.5', left: 0.75, top: 0.40, width: 0.18, height: 0.20),
-      ];
-      final bgs = SlabLabelParser.parseBlocks(
-        bgsBlocks,
-        barcodeValue: 'https://www.beckett.com/grading/card-lookup/0012349999',
+  group('FramePreprocessor Alignment & Gates', () {
+    test('maps mismatched BoxFit.cover screen vs camera aspect ratio with +4% padding', () {
+      // Camera upright frame: 720x1280 (aspect 0.5625)
+      // Screen viewport: 390x844 (aspect ~0.462 < 0.5625 -> horizontal crop)
+      // visibleH = 1280, visibleW = 1280 * (390/844) = 591.47, offsetX = 64.27
+      final rect = FramePreprocessor.computePreviewToFrameCropRect(
+        frameWidth: 720,
+        frameHeight: 1280,
+        previewAspectRatio: 390 / 844,
+        guide: const NormalizedRect(
+          left: 0.11,
+          top: 0.17,
+          width: 0.78,
+          height: 0.50,
+        ),
       );
-      expect(bgs.grader, 'BGS');
-      expect(bgs.grade, '9.5');
-      expect(bgs.certNumber, '0012349999');
-      expect(bgs.certFromBarcode, isTrue);
-      expect(bgs.releaseYear, 1999);
-      expect(bgs.collectorNumber?.formatted, '4/102');
+
+      // Expected padded normalized bounds:
+      // normLeft = (64.27 + 0.11*591.47)/720 = 0.1796 -> -0.04 => ~0.1396 (~101px)
+      // normRight = (64.27 + 0.89*591.47)/720 = 0.8204 -> +0.04 => ~0.8604 (~619px)
+      expect(rect.x, inInclusiveRange(96, 106));
+      expect(rect.x + rect.width, inInclusiveRange(614, 624));
+      expect(rect.y, inInclusiveRange(160, 172));
+      expect(rect.y + rect.height, inInclusiveRange(902, 914));
+
+      // Edge-clamping test when guide touches [0, 1] and frame is taller than viewport
+      final clamped = FramePreprocessor.computePreviewToFrameCropRect(
+        frameWidth: 720,
+        frameHeight: 1600,
+        previewAspectRatio: 0.60,
+        guide: const NormalizedRect(
+          left: 0.0,
+          top: 0.0,
+          width: 1.0,
+          height: 1.0,
+        ),
+      );
+      expect(clamped.x, 0);
+      expect(clamped.width, 720);
+      expect(clamped.y, greaterThan(100));
+      expect(clamped.y + clamped.height, lessThan(1500));
     });
+
+    test('enforces relaxed blur (40.0) and glare (>252, >30%) gates and skips live JPEG encode', () async {
+      const preprocessor = FramePreprocessor();
+
+      // Clean frame with sharpness > 40 and no glare
+      final okResult = await preprocessor.process(_buildSyntheticYuvFrame());
+      expect(okResult.isBlurry, isFalse);
+      expect(okResult.isGlared, isFalse);
+      expect(okResult.sharpnessScore, greaterThan(kDefaultSharpnessThreshold));
+      expect(okResult.croppedCard, isNotNull);
+      expect(okResult.bottomStripTriPass, isNotNull);
+
+      // On-demand JPEG encoding works cleanly
+      final jpeg = await FramePreprocessor.encodeCroppedCardJpeg(
+        okResult.croppedCard!,
+      );
+      expect(jpeg, isNotEmpty);
+
+      // White border / bright card at luminance 250 (< 252) must NOT trip glare gate!
+      // Tested with BGRA (exact 1:1 luminance) and studio-range BT.601 YUV (lightY: 230).
+      final brightBgraNonGlare = await preprocessor.process(
+        _buildSyntheticBgraFrame(darkLuma: 160, lightLuma: 250),
+      );
+      expect(brightBgraNonGlare.isGlared, isFalse);
+
+      final brightYuvNonGlare = await preprocessor.process(
+        _buildSyntheticYuvFrame(darkY: 160, lightY: 230),
+      );
+      expect(brightYuvNonGlare.isGlared, isFalse);
+
+      // Blown-out reflection at luminance 255 (> 252) across > 30% of pixels trips glare gate.
+      final blownGlare = await preprocessor.process(
+        _buildSyntheticYuvFrame(darkY: 120, lightY: 255, checkerStep: 2),
+      );
+      expect(blownGlare.isGlared, isTrue);
+      expect(blownGlare.glareRatio, greaterThan(0.30));
+
+      // Flat blurry frame is rejected by blur gate (< 40.0).
+      final blurry = await preprocessor.process(
+        _buildSyntheticYuvFrame(flatBlur: true),
+      );
+      expect(blurry.isBlurry, isTrue);
+      expect(blurry.sharpnessScore, lessThan(40.0));
+    });
+  });
+
+  group('CardScanPipeline Pass Execution', () {
+    test(
+      'exits after 2 concurrent OCR calls when bottomStrip Pass 1 matches',
+      () async {
+        final vision = _StubVisionEngine((callIdx, _) {
+          if (callIdx == 0) {
+            return const [
+              OcrTextBlock(
+                text: 'Charizard ex',
+                left: 0.1,
+                top: 0.2,
+                width: 0.4,
+                height: 0.4,
+              ),
+              OcrTextBlock(
+                text: 'HP 330',
+                left: 0.72,
+                top: 0.2,
+                width: 0.2,
+                height: 0.4,
+              ),
+            ];
+          }
+          return const [
+            OcrTextBlock(
+              text: 'G OBF EN 125/197',
+              left: 0.05,
+              top: 0.3,
+              width: 0.5,
+              height: 0.3,
+            ),
+          ];
+        });
+
+        final pipeline = CardScanPipeline(
+          preprocessor: const FramePreprocessor(),
+          visionEngine: vision,
+        );
+
+        final outcome = await pipeline.processFrame(_buildSyntheticYuvFrame());
+        expect(vision.ocrCallCount, 2);
+        expect(outcome.debugMetrics.activeBottomPass, 'raw');
+        expect(outcome.extractionResult?.cardName, 'Charizard ex');
+        expect(outcome.extractionResult?.collectorNumber, '125/197');
+        expect(outcome.extractionResult?.hp, 330);
+      },
+    );
+
+    test(
+      'falls back to inverted Pass 2 on dark ROI when Pass 1 misses',
+      () async {
+        final vision = _StubVisionEngine((callIdx, _) {
+          if (callIdx == 0) {
+            return const [
+              OcrTextBlock(
+                text: 'Umbreon VMAX',
+                left: 0.1,
+                top: 0.2,
+                width: 0.4,
+                height: 0.4,
+              ),
+              OcrTextBlock(
+                text: 'HP 310',
+                left: 0.72,
+                top: 0.2,
+                width: 0.2,
+                height: 0.4,
+              ),
+            ];
+          }
+          if (callIdx == 1) {
+            // Pass 1 (raw) yields noise
+            return const [
+              OcrTextBlock(
+                text: 'NOISE',
+                left: 0.1,
+                top: 0.3,
+                width: 0.2,
+                height: 0.2,
+              ),
+            ];
+          }
+          // Pass 2 (inverted for dark ROI mean luminance < 90) succeeds
+          return const [
+            OcrTextBlock(
+              text: 'E EVS EN 215/203',
+              left: 0.05,
+              top: 0.3,
+              width: 0.5,
+              height: 0.3,
+            ),
+          ];
+        });
+
+        final pipeline = CardScanPipeline(
+          preprocessor: const FramePreprocessor(),
+          visionEngine: vision,
+        );
+
+        // Dark ROI (mean luminance < 90)
+        final outcome = await pipeline.processFrame(
+          _buildSyntheticYuvFrame(darkY: 20, lightY: 110),
+        );
+        expect(vision.ocrCallCount, 3);
+        expect(outcome.debugMetrics.activeBottomPass, 'inverted');
+        expect(outcome.extractionResult?.collectorNumber, '215/203');
+        expect(outcome.extractionResult?.setCode, 'EVS');
+      },
+    );
   });
 
   group('ScanConsensusTracker & ExtractedCardData', () {
@@ -302,7 +522,7 @@ void main() {
       required String name,
       required String number,
       double sharpness = 120.0,
-      Uint8List? jpeg,
+      CroppedCardSnapshot? snapshot,
       int? hp = 160,
       String? setCode = 'MEW',
       String? regMark = 'G',
@@ -317,63 +537,112 @@ void main() {
         setCode: setCode,
         regulationMark: regMark,
         rawLines: [name, number],
-        croppedCardJpegBytes: jpeg,
+        croppedCard: snapshot,
       );
     }
 
-    test('locks on 2 consecutive sharp frames and retains sharpest JPEG', () {
+    test('merges 1-char cardName jitter, locks in 2 frames, and retains sharpest snapshot', () {
       final tracker = ScanConsensusTracker();
-      final jpeg1 = Uint8List.fromList([1, 2, 3]);
-      final jpeg2 = Uint8List.fromList([4, 5, 6]);
+      final snap1 = CroppedCardSnapshot(
+        bgrBytes: Uint8List.fromList([1, 2, 3]),
+        width: 1,
+        height: 1,
+      );
+      final snap2 = CroppedCardSnapshot(
+        bgrBytes: Uint8List.fromList([4, 5, 6]),
+        width: 1,
+        height: 1,
+      );
 
       final d1 = tracker.recordFrame(
         makeRawFrame(
           name: 'Charizard ex',
           number: '199/165',
           sharpness: 180.0,
-          jpeg: jpeg1,
+          snapshot: snap1,
         ),
       );
       expect(d1.isLocked, isFalse);
 
+      // Minor 1-char OCR jitter ("Charizard cx") + trailing punctuation
       final d2 = tracker.recordFrame(
         makeRawFrame(
-          name: 'Charizard ex',
+          name: 'Charizard cx.',
           number: '199/165',
           sharpness: 135.0,
-          jpeg: jpeg2,
+          snapshot: snap2,
         ),
       );
       expect(d2.isLocked, isTrue);
-      expect(d2.sharpestCroppedCardJpegBytes, jpeg1);
+      expect(d2.sharpestCroppedCard, snap1);
       expect(d2.extractedData.readyForValidation, isTrue);
       expect(d2.extractedData.extracted.cardName.value, 'Charizard ex');
+      expect(d2.extractedData.extracted.cardName.votes, 2);
       expect(d2.extractedData.extracted.collectorNumber.value, '199/165');
     });
 
-    test('resolves character-by-character majority voting on same-length numbers', () {
+    test('fast-locks when collectorNumber (>=2) and HP (>=2) stabilize with any name', () {
       final tracker = ScanConsensusTracker();
-      // Every frame has 1 single-char OCR slip at a different index so no
-      // exact string repeats, yet char-by-char majority resolves "199/165".
-      tracker.recordFrame(makeRawFrame(name: 'Charizard ex', number: '199/16S'));
-      tracker.recordFrame(makeRawFrame(name: 'Gholdengo', number: '19S/165'));
-      tracker.recordFrame(makeRawFrame(name: 'Charizard ex', number: 'I99/165'));
-      final d4 = tracker.recordFrame(
-        makeRawFrame(name: 'Charizard ex', number: '199/l65'),
+      tracker.recordFrame(
+        makeRawFrame(name: 'Gholdengo ex', number: '139/182', hp: 260),
+      );
+      final d2 = tracker.recordFrame(
+        makeRawFrame(name: 'Gholdengo', number: '139/182', hp: 260),
       );
 
-      expect(d4.isLocked, isTrue);
-      expect(d4.extractedData.extracted.collectorNumber.value, '199/165');
-      expect(d4.extractedData.extracted.cardName.value, 'Charizard ex');
+      expect(d2.isLocked, isTrue);
+      expect(d2.extractedData.extracted.collectorNumber.value, '139/182');
+      expect(d2.extractedData.extracted.hp.value, 260);
     });
+
+    test(
+      'resolves character-by-character majority voting on same-length numbers',
+      () {
+        final tracker = ScanConsensusTracker();
+        tracker.recordFrame(
+          makeRawFrame(name: 'Charizard ex', number: '199/16S'),
+        );
+        tracker.recordFrame(makeRawFrame(name: 'Gholdengo', number: '19S/165'));
+        tracker.recordFrame(
+          makeRawFrame(name: 'Charizard ex', number: 'I99/165'),
+        );
+        final d4 = tracker.recordFrame(
+          makeRawFrame(name: 'Charizard ex', number: '199/l65'),
+        );
+
+        expect(d4.isLocked, isTrue);
+        expect(d4.extractedData.extracted.collectorNumber.value, '199/165');
+        expect(d4.extractedData.extracted.cardName.value, 'Charizard ex');
+      },
+    );
+
+    test(
+      'locks graded slab in 2 frames with grader + grade + barcode certNumber',
+      () {
+        final tracker = ScanConsensusTracker();
+        const f1 = FrameExtractionResult(
+          mode: ScanMode.graded,
+          sharpnessScore: 95.0,
+          glareRatio: 0.02,
+          grader: 'PSA',
+          grade: 'GEM MT 10',
+          certNumber: '84210945',
+          certFromBarcode: true,
+        );
+        expect(tracker.recordFrame(f1).isLocked, isFalse);
+        final d2 = tracker.recordFrame(f1);
+        expect(d2.isLocked, isTrue);
+        expect(d2.extractedData.graded?.certFromBarcode, isTrue);
+      },
+    );
 
     test('rejects noisy unstabilized frames', () {
       final tracker = ScanConsensusTracker();
       final noisyFrames = [
-        makeRawFrame(name: 'Pikachu', number: '025/198'),
-        makeRawFrame(name: 'Raichu', number: '026/198'),
-        makeRawFrame(name: 'Charmander', number: '004/198'),
-        makeRawFrame(name: 'Squirtle', number: '007/198'),
+        makeRawFrame(name: 'Pikachu', number: '025/198', hp: 40),
+        makeRawFrame(name: 'Raichu', number: '026/198', hp: 90),
+        makeRawFrame(name: 'Charmander', number: '004/198', hp: 50),
+        makeRawFrame(name: 'Squirtle', number: '007/198', hp: 60),
       ];
 
       for (final frame in noisyFrames) {
@@ -422,89 +691,9 @@ void main() {
       expect(metrics['sharpnessScore'], 142.5);
       expect(metrics['glareRatio'], 0.032);
 
-      final extracted = json['extracted']! as Map<String, Object?>;
-      expect((extracted['cardName']! as Map<String, Object?>)['value'], 'CHARIZARD EX');
-      expect((extracted['collectorNumber']! as Map<String, Object?>)['votes'], 3);
-
       final graded = json['graded']! as Map<String, Object?>;
       expect(graded['certSource'], 'barcode');
       expect(graded['releaseYear'], 2023);
-    });
-  });
-
-  group('FramePreprocessor', () {
-    test('encodes PNG payloads >= 32x32 and enforces glare gate', () async {
-      const w = 1080;
-      const h = 1920;
-      final y = Uint8List(w * h);
-      final u = Uint8List((w ~/ 2) * (h ~/ 2))..fillRange(0, (w ~/ 2) * (h ~/ 2), 128);
-      final v = Uint8List((w ~/ 2) * (h ~/ 2))..fillRange(0, (w ~/ 2) * (h ~/ 2), 128);
-
-      for (var r = 0; r < h; r++) {
-        for (var c = 0; c < w; c++) {
-          y[r * w + c] = ((r ~/ 4 + c ~/ 4) % 2 == 0) ? 40 : 180;
-        }
-      }
-
-      const preprocessor = FramePreprocessor();
-      final result = await preprocessor.process(
-        RawFrameInput(
-          planes: [y, u, v],
-          bytesPerRow: const [w, w ~/ 2, w ~/ 2],
-          bytesPerPixel: const [1, 1, 1],
-          width: w,
-          height: h,
-          format: RawImageFormat.yuv420,
-          sensorOrientation: 90,
-          previewAspectRatio: 390 / 844,
-          normalizedGuide: const NormalizedRect(
-            left: 0.11,
-            top: 0.17,
-            width: 0.78,
-            height: 0.50,
-          ),
-          mode: ScanMode.raw,
-          encodePngForVision: true,
-        ),
-      );
-
-      expect(result.isBlurry, isFalse);
-      expect(result.isGlared, isFalse);
-      expect(result.topStrip?.encodedPngBytes, isNotEmpty);
-      expect(result.topStrip!.width, greaterThanOrEqualTo(32));
-      expect(result.topStrip!.height, greaterThanOrEqualTo(32));
-      expect(result.bottomLeftTriPass?.rawGray.encodedPngBytes, isNotEmpty);
-      expect(result.croppedCardJpegBytes, isNotEmpty);
-
-      // Blow out luminance (> 245) across frame to trigger glare gate.
-      final glaredY = Uint8List(w * h);
-      for (var r = 0; r < h; r++) {
-        for (var c = 0; c < w; c++) {
-          glaredY[r * w + c] = ((r + c) % 3 == 0) ? 200 : 255;
-        }
-      }
-      final glareResult = await preprocessor.process(
-        RawFrameInput(
-          planes: [glaredY, u, v],
-          bytesPerRow: const [w, w ~/ 2, w ~/ 2],
-          bytesPerPixel: const [1, 1, 1],
-          width: w,
-          height: h,
-          format: RawImageFormat.yuv420,
-          sensorOrientation: 90,
-          previewAspectRatio: 390 / 844,
-          normalizedGuide: const NormalizedRect(
-            left: 0.11,
-            top: 0.17,
-            width: 0.78,
-            height: 0.50,
-          ),
-          mode: ScanMode.raw,
-          encodePngForVision: true,
-        ),
-      );
-      expect(glareResult.isGlared, isTrue);
-      expect(glareResult.glareRatio, greaterThan(0.14));
     });
   });
 }

@@ -27,7 +27,7 @@ class FrameExtractionResult {
     this.releaseYear,
     this.setLine,
     this.rawLines = const [],
-    this.croppedCardJpegBytes,
+    this.croppedCard,
   });
 
   final ScanMode mode;
@@ -45,7 +45,17 @@ class FrameExtractionResult {
   final int? releaseYear;
   final String? setLine;
   final List<String> rawLines;
-  final Uint8List? croppedCardJpegBytes;
+  final CroppedCardSnapshot? croppedCard;
+}
+
+class DebugFrameArtifacts {
+  const DebugFrameArtifacts({
+    required this.croppedCard,
+    required this.roiPngs,
+  });
+
+  final CroppedCardSnapshot? croppedCard;
+  final Map<String, Uint8List> roiPngs;
 }
 
 class PipelineFrameOutcome {
@@ -53,13 +63,13 @@ class PipelineFrameOutcome {
     required this.extractionResult,
     required this.debugMetrics,
     this.nonBlockingHint,
-    this.debugPngs = const {},
+    this.debugArtifacts,
   });
 
   final FrameExtractionResult? extractionResult;
   final ScannerDebugMetrics debugMetrics;
   final String? nonBlockingHint;
-  final Map<String, Uint8List> debugPngs;
+  final DebugFrameArtifacts? debugArtifacts;
 }
 
 class CardScanPipeline {
@@ -85,7 +95,7 @@ class CardScanPipeline {
           rejectedByBlurGate: true,
           latencyMs: stopwatch.elapsedMilliseconds,
           statusNote:
-              'Rejected by blur gate (${preprocessed.sharpnessScore.toStringAsFixed(1)} < ${input.sharpnessThreshold})',
+              'REJECTED: BLUR (${preprocessed.sharpnessScore.toStringAsFixed(1)} < ${input.sharpnessThreshold})',
         ),
       );
     }
@@ -101,7 +111,7 @@ class CardScanPipeline {
           rejectedByGlareGate: true,
           latencyMs: stopwatch.elapsedMilliseconds,
           statusNote:
-              'Rejected by glare gate (${(preprocessed.glareRatio * 100).toStringAsFixed(1)}% > ${(input.glareThreshold * 100).toStringAsFixed(0)}%)',
+              'REJECTED: GLARE (${(preprocessed.glareRatio * 100).toStringAsFixed(1)}% > ${(input.glareThreshold * 100).toStringAsFixed(0)}%)',
         ),
       );
     }
@@ -122,7 +132,17 @@ class CardScanPipeline {
     required PreprocessedFrameResult preprocessed,
     required Stopwatch stopwatch,
   }) async {
-    final topBlocks = await _visionEngine.recognizeText(preprocessed.topStrip!);
+    final topPayload = preprocessed.topStrip!;
+    final bottomTriPass = preprocessed.bottomStripTriPass!;
+
+    // Pass 1: Run topStrip OCR and bottomStrip rawGray OCR concurrently (2 calls total).
+    final initialResults = await Future.wait([
+      _visionEngine.recognizeText(topPayload),
+      _visionEngine.recognizeText(bottomTriPass.rawGray),
+    ]);
+
+    final topBlocks = initialResults[0];
+    final pass1Blocks = initialResults[1];
     final topData = TopStripParser.parse(topBlocks);
 
     final roiTexts = <String, String>{
@@ -132,28 +152,45 @@ class CardScanPipeline {
       ...topBlocks.map((b) => b.text),
     ];
 
-    final blResult = await _runBottomTriPass(
-      triPass: preprocessed.bottomLeftTriPass!,
-      roiPrefix: 'bottomLeft',
-      roiTexts: roiTexts,
-      rawLines: rawLines,
-    );
+    final pass1Text = pass1Blocks.map((b) => b.text).join(' ').trim();
+    roiTexts['bottomStrip(raw)'] = pass1Text;
+    for (final b in pass1Blocks) {
+      rawLines.add(b.text);
+    }
 
-    var numberMatch = blResult.match;
-    var activePass = blResult.activePass;
-    var bottomMetaText = blResult.collectedText;
+    var numberMatch = CollectorNumberParser.parse(pass1Text);
+    var activePass = 'raw';
+    var bottomMetaText = pass1Text;
 
+    // Pass 2 & conditional Pass 3 only if Pass 1 failed to parse a collector number.
     if (numberMatch == null) {
-      final brResult = await _runBottomTriPass(
-        triPass: preprocessed.bottomRightTriPass!,
-        roiPrefix: 'bottomRight',
-        roiTexts: roiTexts,
-        rawLines: rawLines,
-      );
-      numberMatch = brResult.match;
-      activePass = brResult.activePass ?? activePass;
-      if (brResult.collectedText.isNotEmpty) {
-        bottomMetaText = '$bottomMetaText ${brResult.collectedText}'.trim();
+      final remainingPasses = <(String name, VisionImagePayload payload)>[
+        if (bottomTriPass.meanLuminance < kDarkRoiMeanLuminanceThreshold &&
+            bottomTriPass.inverted != null) ...[
+          ('inverted', bottomTriPass.inverted!),
+          ('clahe', bottomTriPass.clahe),
+        ] else ...[
+          ('clahe', bottomTriPass.clahe),
+          if (bottomTriPass.inverted != null)
+            ('inverted', bottomTriPass.inverted!),
+        ],
+      ];
+
+      for (final (passName, payload) in remainingPasses) {
+        activePass = passName;
+        final blocks = await _visionEngine.recognizeText(payload);
+        final joined = blocks.map((b) => b.text).join(' ').trim();
+        roiTexts['bottomStrip($passName)'] = joined;
+        for (final b in blocks) {
+          rawLines.add(b.text);
+        }
+        if (joined.isNotEmpty) {
+          bottomMetaText = '$bottomMetaText $joined'.trim();
+        }
+        numberMatch = CollectorNumberParser.parse(joined);
+        if (numberMatch != null) {
+          break;
+        }
       }
     }
 
@@ -171,12 +208,26 @@ class CardScanPipeline {
       regulationMark: bottomMeta.regulationMark,
       hp: topData.hp,
       rawLines: rawLines,
-      croppedCardJpegBytes: preprocessed.croppedCardJpegBytes,
+      croppedCard: preprocessed.croppedCard,
     );
+
+    final debugRoiPngs = <String, Uint8List>{
+      if (topPayload.encodedPngBytes != null)
+        'top_strip.png': topPayload.encodedPngBytes!,
+      if (bottomTriPass.rawGray.encodedPngBytes != null)
+        'bottom_strip_raw.png': bottomTriPass.rawGray.encodedPngBytes!,
+      if (bottomTriPass.clahe.encodedPngBytes != null)
+        'bottom_strip_clahe.png': bottomTriPass.clahe.encodedPngBytes!,
+      if (bottomTriPass.inverted?.encodedPngBytes != null)
+        'bottom_strip_inverted.png': bottomTriPass.inverted!.encodedPngBytes!,
+    };
 
     return PipelineFrameOutcome(
       extractionResult: extraction,
-      debugPngs: preprocessed.debugPngs,
+      debugArtifacts: DebugFrameArtifacts(
+        croppedCard: preprocessed.croppedCard,
+        roiPngs: debugRoiPngs,
+      ),
       debugMetrics: ScannerDebugMetrics(
         sharpnessScore: preprocessed.sharpnessScore,
         glareRatio: preprocessed.glareRatio,
@@ -189,122 +240,101 @@ class CardScanPipeline {
     );
   }
 
-  Future<_BottomPassResult> _runBottomTriPass({
-    required TriPassPayload triPass,
-    required String roiPrefix,
-    required Map<String, String> roiTexts,
-    required List<String> rawLines,
-  }) async {
-    final passes = <(String name, VisionImagePayload payload)>[
-      ('raw', triPass.rawGray),
-      ('clahe', triPass.clahe),
-      if (triPass.inverted != null) ('inverted', triPass.inverted!),
-    ];
-
-    final collectedBuffer = StringBuffer();
-    String? lastPass;
-
-    for (final (passName, payload) in passes) {
-      lastPass = passName;
-      final blocks = await _visionEngine.recognizeText(payload);
-      final joined = blocks.map((b) => b.text).join(' ').trim();
-      roiTexts['$roiPrefix($passName)'] = joined;
-      for (final block in blocks) {
-        rawLines.add(block.text);
-      }
-      if (joined.isNotEmpty) {
-        collectedBuffer.write(' $joined');
-      }
-
-      final match = CollectorNumberParser.parse(joined);
-      if (match != null) {
-        return _BottomPassResult(
-          match: match,
-          activePass: passName,
-          collectedText: collectedBuffer.toString().trim(),
-        );
-      }
-    }
-
-    return _BottomPassResult(
-      match: null,
-      activePass: lastPass,
-      collectedText: collectedBuffer.toString().trim(),
-    );
-  }
-
   Future<PipelineFrameOutcome> _processGradedFrame({
     required PreprocessedFrameResult preprocessed,
     required Stopwatch stopwatch,
   }) async {
-    final barcodesFuture =
-        _visionEngine.detectBarcodes(preprocessed.slabBarcodePayload!);
-
     final triPass = preprocessed.slabLabelTriPass!;
-    final passes = <(String name, VisionImagePayload payload)>[
-      ('raw', triPass.rawGray),
-      ('clahe', triPass.clahe),
-      if (triPass.inverted != null) ('inverted', triPass.inverted!),
-    ];
 
-    final roiTexts = <String, String>{};
-    final rawLines = <String>[];
-    final barcodes = await barcodesFuture;
+    final initialResults = await Future.wait<Object>([
+      _visionEngine.detectBarcodes(preprocessed.slabBarcodePayload!),
+      _visionEngine.recognizeText(triPass.rawGray),
+    ]);
+
+    final barcodes = initialResults[0] as List<String>;
+    final pass1Blocks = initialResults[1] as List<OcrTextBlock>;
     final primaryBarcode = barcodes.isEmpty ? null : barcodes.first;
 
-    SlabLabelData? bestSlabData;
-    String? activePass;
+    final roiTexts = <String, String>{
+      'slabLabel(raw)': pass1Blocks.map((b) => b.text).join(' | '),
+    };
+    final rawLines = <String>[
+      ...pass1Blocks.map((b) => b.text),
+    ];
 
-    for (final (passName, payload) in passes) {
-      activePass = passName;
-      final blocks = await _visionEngine.recognizeText(payload);
-      roiTexts['slabLabel($passName)'] = blocks.map((b) => b.text).join(' | ');
-      for (final b in blocks) {
-        rawLines.add(b.text);
-      }
+    var bestSlabData = SlabLabelParser.parseBlocks(
+      pass1Blocks,
+      barcodeValue: primaryBarcode,
+    );
+    var activePass = 'raw';
 
-      final parsed = SlabLabelParser.parseBlocks(
-        blocks,
-        barcodeValue: primaryBarcode,
-      );
-      if (bestSlabData == null || _slabCompleteness(parsed) > _slabCompleteness(bestSlabData)) {
-        bestSlabData = parsed;
-      }
+    if (!_isGradedComplete(bestSlabData)) {
+      final remainingPasses = <(String name, VisionImagePayload payload)>[
+        if (triPass.meanLuminance < kDarkRoiMeanLuminanceThreshold &&
+            triPass.inverted != null) ...[
+          ('inverted', triPass.inverted!),
+          ('clahe', triPass.clahe),
+        ] else ...[
+          ('clahe', triPass.clahe),
+          if (triPass.inverted != null) ('inverted', triPass.inverted!),
+        ],
+      ];
 
-      if (parsed.grader != null &&
-          parsed.grade != null &&
-          (parsed.certNumber != null || parsed.cardName != null)) {
-        break;
-      }
-    }
+      for (final (passName, payload) in remainingPasses) {
+        activePass = passName;
+        final blocks = await _visionEngine.recognizeText(payload);
+        roiTexts['slabLabel($passName)'] =
+            blocks.map((b) => b.text).join(' | ');
+        for (final b in blocks) {
+          rawLines.add(b.text);
+        }
 
-    final slabData = bestSlabData ??
-        SlabLabelParser.parseBlocks(
-          const <OcrTextBlock>[],
+        final parsed = SlabLabelParser.parseBlocks(
+          blocks,
           barcodeValue: primaryBarcode,
         );
+        if (_slabCompleteness(parsed) > _slabCompleteness(bestSlabData)) {
+          bestSlabData = parsed;
+        }
+        if (_isGradedComplete(parsed)) {
+          break;
+        }
+      }
+    }
 
     stopwatch.stop();
     final extraction = FrameExtractionResult(
       mode: ScanMode.graded,
       sharpnessScore: preprocessed.sharpnessScore,
       glareRatio: preprocessed.glareRatio,
-      cardName: slabData.cardName,
-      collectorNumber: slabData.collectorNumber?.formatted,
-      setCode: slabData.collectorNumber?.setCodeHint,
-      grader: slabData.grader,
-      grade: slabData.grade,
-      certNumber: slabData.certNumber,
-      certFromBarcode: slabData.certFromBarcode,
-      releaseYear: slabData.releaseYear,
-      setLine: slabData.setLine,
+      cardName: bestSlabData.cardName,
+      collectorNumber: bestSlabData.collectorNumber?.formatted,
+      setCode: bestSlabData.collectorNumber?.setCodeHint,
+      grader: bestSlabData.grader,
+      grade: bestSlabData.grade,
+      certNumber: bestSlabData.certNumber,
+      certFromBarcode: bestSlabData.certFromBarcode,
+      releaseYear: bestSlabData.releaseYear,
+      setLine: bestSlabData.setLine,
       rawLines: rawLines,
-      croppedCardJpegBytes: preprocessed.croppedCardJpegBytes,
+      croppedCard: preprocessed.croppedCard,
     );
+
+    final debugRoiPngs = <String, Uint8List>{
+      if (triPass.rawGray.encodedPngBytes != null)
+        'slab_label_raw.png': triPass.rawGray.encodedPngBytes!,
+      if (triPass.clahe.encodedPngBytes != null)
+        'slab_label_clahe.png': triPass.clahe.encodedPngBytes!,
+      if (triPass.inverted?.encodedPngBytes != null)
+        'slab_label_inverted.png': triPass.inverted!.encodedPngBytes!,
+    };
 
     return PipelineFrameOutcome(
       extractionResult: extraction,
-      debugPngs: preprocessed.debugPngs,
+      debugArtifacts: DebugFrameArtifacts(
+        croppedCard: preprocessed.croppedCard,
+        roiPngs: debugRoiPngs,
+      ),
       debugMetrics: ScannerDebugMetrics(
         sharpnessScore: preprocessed.sharpnessScore,
         glareRatio: preprocessed.glareRatio,
@@ -313,10 +343,15 @@ class CardScanPipeline {
         detectedBarcodes: barcodes,
         latencyMs: stopwatch.elapsedMilliseconds,
         statusNote:
-            'Grader=${slabData.grader ?? "?"} Grade=${slabData.grade ?? "?"} Cert=${slabData.certNumber ?? "?"}',
+            'Grader=${bestSlabData.grader ?? "?"} Grade=${bestSlabData.grade ?? "?"} Cert=${bestSlabData.certNumber ?? "?"}',
       ),
     );
   }
+
+  static bool _isGradedComplete(SlabLabelData data) =>
+      data.grader != null &&
+      data.grade != null &&
+      (data.certNumber != null || data.cardName != null);
 
   static int _slabCompleteness(SlabLabelData data) {
     var score = 0;
@@ -328,16 +363,4 @@ class CardScanPipeline {
     if (data.releaseYear != null) score++;
     return score;
   }
-}
-
-class _BottomPassResult {
-  const _BottomPassResult({
-    required this.match,
-    required this.activePass,
-    required this.collectedText,
-  });
-
-  final CollectorNumberMatch? match;
-  final String? activePass;
-  final String collectedText;
 }

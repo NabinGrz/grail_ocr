@@ -29,10 +29,10 @@ class DebugMetricsOverlay extends StatelessWidget {
         .join(' | ');
 
     final gateLabel = metrics.rejectedByBlurGate
-        ? '(BLUR REJECT)'
+        ? 'REJECTED: BLUR'
         : metrics.rejectedByGlareGate
-            ? '(GLARE REJECT)'
-            : '(OK)';
+            ? 'REJECTED: GLARE'
+            : 'OK';
 
     return Container(
       width: double.infinity,
@@ -61,8 +61,8 @@ class DebugMetricsOverlay extends StatelessWidget {
               children: [
                 Expanded(
                   child: Text(
-                    'Sharp: ${metrics.sharpnessScore.toStringAsFixed(1)} | '
-                    'Glare: ${(metrics.glareRatio * 100).toStringAsFixed(1)}% $gateLabel | '
+                    '[$gateLabel] Sharp: ${metrics.sharpnessScore.toStringAsFixed(1)} | '
+                    'Glare: ${(metrics.glareRatio * 100).toStringAsFixed(1)}% | '
                     '${metrics.latencyMs} ms',
                     style: TextStyle(
                       color: (metrics.rejectedByBlurGate ||

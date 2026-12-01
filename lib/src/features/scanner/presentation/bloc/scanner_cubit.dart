@@ -32,7 +32,7 @@ class ScannerCubit extends Cubit<ScannerState> {
 
   bool _isInferenceActive = false;
   DateTime _lastProcessedAt = DateTime.fromMillisecondsSinceEpoch(0);
-  Map<String, Uint8List> _latestDebugPngs = const {};
+  DebugFrameArtifacts? _latestDebugArtifacts;
 
   void setCameraReady(bool ready) {
     emit(state.copyWith(isCameraReady: ready, clearFailure: true));
@@ -51,7 +51,7 @@ class ScannerCubit extends Cubit<ScannerState> {
       return;
     }
     _consensusTracker.reset();
-    _latestDebugPngs = const {};
+    _latestDebugArtifacts = null;
     emit(
       state.copyWith(
         mode: mode,
@@ -73,12 +73,12 @@ class ScannerCubit extends Cubit<ScannerState> {
   void toggleDebugOverlay() {
     final next = !state.showDebugOverlay;
     if (!next) {
-      _latestDebugPngs = const {};
+      _latestDebugArtifacts = null;
     }
     emit(
       state.copyWith(
         showDebugOverlay: next,
-        hasDebugSnapshots: next && _latestDebugPngs.isNotEmpty,
+        hasDebugSnapshots: next && _latestDebugArtifacts != null,
         clearSavedDebugRoisPath: !next,
       ),
     );
@@ -102,7 +102,9 @@ class ScannerCubit extends Cubit<ScannerState> {
   }
 
   Future<void> saveDebugRois() async {
-    if (_latestDebugPngs.isEmpty) {
+    final artifacts = _latestDebugArtifacts;
+    if (artifacts == null ||
+        (artifacts.croppedCard == null && artifacts.roiPngs.isEmpty)) {
       emit(
         state.copyWith(
           nonBlockingHint: 'No sharp ROI frame captured yet to save.',
@@ -117,9 +119,21 @@ class ScannerCubit extends Cubit<ScannerState> {
       final outDir = Directory(p.join(tempDir.path, 'grail_debug_rois_$ts'));
       await outDir.create(recursive: true);
 
-      for (final entry in _latestDebugPngs.entries) {
-        final file = File(p.join(outDir.path, entry.key));
-        await file.writeAsBytes(entry.value, flush: true);
+      if (artifacts.croppedCard != null) {
+        final cardPng = await FramePreprocessor.encodeCroppedCardPng(
+          artifacts.croppedCard!,
+        );
+        await File(p.join(outDir.path, 'cropped_card.png')).writeAsBytes(
+          cardPng,
+          flush: true,
+        );
+      }
+
+      for (final entry in artifacts.roiPngs.entries) {
+        await File(p.join(outDir.path, entry.key)).writeAsBytes(
+          entry.value,
+          flush: true,
+        );
       }
 
       if (!isClosed) {
@@ -169,8 +183,8 @@ class ScannerCubit extends Cubit<ScannerState> {
         return;
       }
 
-      if (outcome.debugPngs.isNotEmpty) {
-        _latestDebugPngs = outcome.debugPngs;
+      if (outcome.debugArtifacts != null) {
+        _latestDebugArtifacts = outcome.debugArtifacts;
       }
 
       if (outcome.extractionResult == null) {
@@ -180,7 +194,7 @@ class ScannerCubit extends Cubit<ScannerState> {
             debugMetrics: outcome.debugMetrics,
             nonBlockingHint: outcome.nonBlockingHint,
             clearNonBlockingHint: outcome.nonBlockingHint == null,
-            hasDebugSnapshots: _latestDebugPngs.isNotEmpty,
+            hasDebugSnapshots: _latestDebugArtifacts != null,
             clearFailure: true,
           ),
         );
@@ -203,8 +217,11 @@ class ScannerCubit extends Cubit<ScannerState> {
 
       if (decision.isLocked) {
         String? jpegPath;
-        final jpegBytes = decision.sharpestCroppedCardJpegBytes;
-        if (jpegBytes != null && jpegBytes.isNotEmpty) {
+        final sharpestCard = decision.sharpestCroppedCard;
+        if (sharpestCard != null) {
+          final jpegBytes = await FramePreprocessor.encodeCroppedCardJpeg(
+            sharpestCard,
+          );
           final tempDir = await _tempDirectoryProvider();
           final ts = DateTime.now().millisecondsSinceEpoch;
           final file = File(p.join(tempDir.path, 'grail_card_$ts.jpg'));
@@ -226,7 +243,7 @@ class ScannerCubit extends Cubit<ScannerState> {
             ),
             consensusReason: decision.reason,
             clearNonBlockingHint: true,
-            hasDebugSnapshots: _latestDebugPngs.isNotEmpty,
+            hasDebugSnapshots: _latestDebugArtifacts != null,
             clearFailure: true,
           ),
         );
@@ -237,7 +254,7 @@ class ScannerCubit extends Cubit<ScannerState> {
             debugMetrics: metricsWithVotes,
             consensusReason: decision.reason,
             clearNonBlockingHint: true,
-            hasDebugSnapshots: _latestDebugPngs.isNotEmpty,
+            hasDebugSnapshots: _latestDebugArtifacts != null,
             clearFailure: true,
           ),
         );

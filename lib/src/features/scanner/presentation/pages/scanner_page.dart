@@ -82,7 +82,7 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
 
       final controller = CameraController(
         backCamera,
-        ResolutionPreset.veryHigh,
+        ResolutionPreset.high,
         enableAudio: false,
         imageFormatGroup: Platform.isIOS
             ? ImageFormatGroup.bgra8888
@@ -96,7 +96,7 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
 
       final minEv = await controller.getMinExposureOffset();
       final maxEv = await controller.getMaxExposureOffset();
-      final targetEv = (-0.5).clamp(minEv, maxEv).toDouble();
+      final targetEv = (-0.2).clamp(minEv, maxEv).toDouble();
       await controller.setExposureOffset(targetEv);
 
       if (!mounted) {
@@ -169,7 +169,6 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
           sensorOrientation: controller.description.sensorOrientation,
           viewportSize: _previewViewportSize,
           mode: state.mode,
-          includeDebugPngs: state.showDebugOverlay,
         ),
       ),
     );
@@ -180,7 +179,6 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
     required int sensorOrientation,
     required Size viewportSize,
     required ScanMode mode,
-    required bool includeDebugPngs,
   }) {
     final guide = ScannerGuideGeometry.computeNormalizedGuideRect(
       viewportSize,
@@ -218,7 +216,6 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
       ),
       mode: mode,
       encodePngForVision: true,
-      includeDebugPngs: includeDebugPngs,
     );
   }
 
@@ -279,10 +276,16 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
                       child: FittedBox(
                         fit: BoxFit.cover,
                         child: SizedBox(
-                          width: controller.value.previewSize?.height ??
-                              constraints.maxWidth,
-                          height: controller.value.previewSize?.width ??
-                              constraints.maxHeight,
+                          width: (controller.description.sensorOrientation % 180 == 90)
+                              ? (controller.value.previewSize?.height ??
+                                  constraints.maxWidth)
+                              : (controller.value.previewSize?.width ??
+                                  constraints.maxWidth),
+                          height: (controller.description.sensorOrientation % 180 == 90)
+                              ? (controller.value.previewSize?.width ??
+                                  constraints.maxHeight)
+                              : (controller.value.previewSize?.height ??
+                                  constraints.maxHeight),
                           child: CameraPreview(controller),
                         ),
                       ),

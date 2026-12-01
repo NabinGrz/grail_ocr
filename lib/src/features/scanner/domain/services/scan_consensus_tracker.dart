@@ -1,5 +1,6 @@
-import 'dart:typed_data';
+import 'dart:math' as math;
 
+import '../../data/vision/frame_preprocessor.dart';
 import '../entities/extracted_card_data.dart';
 import '../entities/scan_mode.dart';
 import '../entities/scanner_debug_metrics.dart';
@@ -11,33 +12,36 @@ class ConsensusDecision {
     required this.isLocked,
     required this.extractedData,
     required this.fieldVotes,
-    this.sharpestCroppedCardJpegBytes,
+    this.sharpestCroppedCard,
     this.reason = '',
   });
 
   final bool isLocked;
   final ExtractedCardData extractedData;
   final List<FieldVoteProgress> fieldVotes;
-  final Uint8List? sharpestCroppedCardJpegBytes;
+  final CroppedCardSnapshot? sharpestCroppedCard;
   final String reason;
 }
 
-/// Rolling 5-frame field-level voter that stabilizes extracted OCR fields and
-/// retains the sharpest cropped card JPEG for downstream validation.
+/// Rolling 5-frame field-level voter that stabilizes extracted OCR fields,
+/// merges minor 1-character `cardName` jitter, and retains the sharpest raw
+/// card crop for single-pass JPEG encoding upon lock.
 class ScanConsensusTracker {
   ScanConsensusTracker({
     this.windowSize = 5,
-    this.requiredMajorityVotes = 3,
+    this.requiredVotesToStabilize = 2,
+    this.charMajorityMinSamples = 3,
   });
 
   final int windowSize;
-  final int requiredMajorityVotes;
+  final int requiredVotesToStabilize;
+  final int charMajorityMinSamples;
 
   final List<FrameExtractionResult> _history = [];
   int _framesEvaluated = 0;
   double _bestSharpness = -1.0;
   double _bestGlareRatio = 0.0;
-  Uint8List? _sharpestJpegBytes;
+  CroppedCardSnapshot? _sharpestCroppedCard;
 
   List<FrameExtractionResult> get history => List.unmodifiable(_history);
 
@@ -46,7 +50,7 @@ class ScanConsensusTracker {
     _framesEvaluated = 0;
     _bestSharpness = -1.0;
     _bestGlareRatio = 0.0;
-    _sharpestJpegBytes = null;
+    _sharpestCroppedCard = null;
   }
 
   ConsensusDecision recordFrame(FrameExtractionResult frame) {
@@ -56,17 +60,13 @@ class ScanConsensusTracker {
       _history.removeAt(0);
     }
 
-    if (frame.croppedCardJpegBytes != null &&
-        frame.sharpnessScore > _bestSharpness) {
+    if (frame.croppedCard != null && frame.sharpnessScore > _bestSharpness) {
       _bestSharpness = frame.sharpnessScore;
       _bestGlareRatio = frame.glareRatio;
-      _sharpestJpegBytes = frame.croppedCardJpegBytes;
+      _sharpestCroppedCard = frame.croppedCard;
     }
 
-    final cardNameVote = _voteString(
-      _history.map((f) => f.cardName).toList(growable: false),
-      caseInsensitive: true,
-    );
+    final cardNameVote = _voteCardName(_history);
     final collectorVote = _voteCollectorNumber(
       _history.map((f) => f.collectorNumber).toList(growable: false),
     );
@@ -134,16 +134,20 @@ class ScanConsensusTracker {
     }
 
     final isLocked = frame.mode == ScanMode.raw
-        ? (cardNameVote.isStabilized && collectorVote.isStabilized)
+        ? ((collectorVote.isStabilized && cardNameVote.isStabilized) ||
+            (collectorVote.isStabilized &&
+                hpVote.isStabilized &&
+                cardNameVote.field.hasValue))
         : (graderStabilized &&
             gradeStabilized &&
             (certFromBarcode ||
-                certOcrVotes >= requiredMajorityVotes ||
-                cardNameVote.field.votes >= requiredMajorityVotes));
+                certOcrVotes >= requiredVotesToStabilize ||
+                cardNameVote.field.votes >= requiredVotesToStabilize));
 
     final metrics = CaptureMetrics(
       framesEvaluated: _framesEvaluated,
-      sharpnessScore: _bestSharpness >= 0 ? _bestSharpness : frame.sharpnessScore,
+      sharpnessScore:
+          _bestSharpness >= 0 ? _bestSharpness : frame.sharpnessScore,
       glareRatio: _bestSharpness >= 0 ? _bestGlareRatio : frame.glareRatio,
     );
 
@@ -213,19 +217,17 @@ class ScanConsensusTracker {
     final reason = isLocked
         ? 'Locked (${frame.mode.name}: ${_framesEvaluated}f)'
         : frame.mode == ScanMode.raw
-            ? 'Votes: name=${cardNameVote.field.votes}/$_historyLengthLabel, #=${collectorVote.field.votes}/$_historyLengthLabel'
+            ? 'Votes: name=${cardNameVote.field.votes}/${_history.length}, #=${collectorVote.field.votes}/${_history.length}, hp=${hpVote.field.votes}/${_history.length}'
             : 'Votes: grader=${gradedData?.grader.votes ?? 0}, grade=${gradedData?.grade.votes ?? 0}, cert=${gradedData?.certNumber.votes ?? 0}';
 
     return ConsensusDecision(
       isLocked: isLocked,
       extractedData: extracted,
       fieldVotes: fieldVotes,
-      sharpestCroppedCardJpegBytes: isLocked ? _sharpestJpegBytes : null,
+      sharpestCroppedCard: isLocked ? _sharpestCroppedCard : null,
       reason: reason,
     );
   }
-
-  int get _historyLengthLabel => _history.length;
 
   List<String> _collectUniqueRawLines() {
     final seen = <String>{};
@@ -241,6 +243,165 @@ class ScanConsensusTracker {
     return out;
   }
 
+  /// Normalizes `cardName` (trim, collapse spaces, strip edge punctuation
+  /// `.,;:'"`, case-insensitive) and merges minor 1-character Levenshtein
+  /// jitter (for keys length >= 5) into the highest-frequency bucket (breaking
+  /// ties by peak frame sharpness).
+  _FieldVoteResult<String> _voteCardName(List<FrameExtractionResult> frames) {
+    final exactCounts = <String, int>{};
+    final maxSharpness = <String, double>{};
+    final displayVariants = <String, Map<String, int>>{};
+    final variantSharpness = <String, double>{};
+
+    for (final frame in frames) {
+      final cleanedDisplay = _cleanNameDisplay(frame.cardName);
+      if (cleanedDisplay == null) {
+        continue;
+      }
+      final key = cleanedDisplay.toLowerCase();
+      exactCounts[key] = (exactCounts[key] ?? 0) + 1;
+      final prevKeySharp = maxSharpness[key] ?? -1.0;
+      if (frame.sharpnessScore > prevKeySharp) {
+        maxSharpness[key] = frame.sharpnessScore;
+      }
+
+      final variants = displayVariants.putIfAbsent(key, () => {});
+      variants[cleanedDisplay] = (variants[cleanedDisplay] ?? 0) + 1;
+      final prevVarSharp = variantSharpness[cleanedDisplay] ?? -1.0;
+      if (frame.sharpnessScore > prevVarSharp) {
+        variantSharpness[cleanedDisplay] = frame.sharpnessScore;
+      }
+    }
+
+    if (exactCounts.isEmpty) {
+      return const _FieldVoteResult<String>(
+        field: ExtractedField<String>(),
+        isStabilized: false,
+      );
+    }
+
+    final sortedKeys = exactCounts.keys.toList()
+      ..sort((a, b) {
+        final countDiff = exactCounts[b]!.compareTo(exactCounts[a]!);
+        if (countDiff != 0) {
+          return countDiff;
+        }
+        final sharpDiff =
+            (maxSharpness[b] ?? 0.0).compareTo(maxSharpness[a] ?? 0.0);
+        return sharpDiff != 0 ? sharpDiff : a.compareTo(b);
+      });
+
+    // Merge minor 1-char Levenshtein jitter into higher-frequency canonical keys.
+    final mergedCounts = <String, int>{};
+    final mergedSharpness = <String, double>{};
+    final mergedDisplays = <String, Map<String, int>>{};
+
+    for (final key in sortedKeys) {
+      String? targetCanonical;
+      if (key.length >= 5) {
+        for (final existing in mergedCounts.keys) {
+          if (existing.length >= 5 && _levenshteinDistance(key, existing) <= 1) {
+            targetCanonical = existing;
+            break;
+          }
+        }
+      }
+
+      final canonical = targetCanonical ?? key;
+      mergedCounts[canonical] = (mergedCounts[canonical] ?? 0) + exactCounts[key]!;
+      final keySharp = maxSharpness[key] ?? 0.0;
+      if (keySharp > (mergedSharpness[canonical] ?? -1.0)) {
+        mergedSharpness[canonical] = keySharp;
+      }
+      final bucketVariants = mergedDisplays.putIfAbsent(canonical, () => {});
+      for (final entry in displayVariants[key]!.entries) {
+        bucketVariants[entry.key] =
+            (bucketVariants[entry.key] ?? 0) + entry.value;
+      }
+    }
+
+    final rankedCanonicals = mergedCounts.keys.toList()
+      ..sort((a, b) {
+        final countDiff = mergedCounts[b]!.compareTo(mergedCounts[a]!);
+        if (countDiff != 0) {
+          return countDiff;
+        }
+        return (mergedSharpness[b] ?? 0.0)
+            .compareTo(mergedSharpness[a] ?? 0.0);
+      });
+    final bestCanonical = rankedCanonicals.first;
+    final bestVotes = mergedCounts[bestCanonical]!;
+
+    final bestDisplay =
+        _pickTopVariant(mergedDisplays[bestCanonical]!, variantSharpness);
+    final alternates = rankedCanonicals
+        .skip(1)
+        .map((c) => _pickTopVariant(mergedDisplays[c]!, variantSharpness))
+        .toList(growable: false);
+
+    return _FieldVoteResult<String>(
+      field: ExtractedField<String>(
+        value: bestDisplay,
+        votes: bestVotes,
+        alternates: alternates,
+      ),
+      isStabilized: bestVotes >= requiredVotesToStabilize,
+    );
+  }
+
+  static String? _cleanNameDisplay(String? raw) {
+    if (raw == null) {
+      return null;
+    }
+    var cleaned = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+    cleaned = cleaned.replaceAll(RegExp(r'''^[.,;:'"]+|[,.;:'"]+$'''), '').trim();
+    return cleaned.isEmpty ? null : cleaned;
+  }
+
+  static String _pickTopVariant(
+    Map<String, int> variants, [
+    Map<String, double> variantSharpness = const {},
+  ]) {
+    return (variants.keys.toList()
+          ..sort((a, b) {
+            final countDiff = variants[b]!.compareTo(variants[a]!);
+            if (countDiff != 0) {
+              return countDiff;
+            }
+            final sharpDiff = (variantSharpness[b] ?? 0.0)
+                .compareTo(variantSharpness[a] ?? 0.0);
+            return sharpDiff != 0 ? sharpDiff : a.compareTo(b);
+          }))
+        .first;
+  }
+
+  static int _levenshteinDistance(String a, String b) {
+    if (a == b) {
+      return 0;
+    }
+    if ((a.length - b.length).abs() > 1) {
+      // Early out when length difference already exceeds threshold 1.
+      return (a.length - b.length).abs();
+    }
+    final prev = List<int>.generate(b.length + 1, (i) => i);
+    final curr = List<int>.filled(b.length + 1, 0);
+
+    for (var i = 1; i <= a.length; i++) {
+      curr[0] = i;
+      for (var j = 1; j <= b.length; j++) {
+        final cost = a[i - 1] == b[j - 1] ? 0 : 1;
+        curr[j] = math.min(
+          math.min(curr[j - 1] + 1, prev[j] + 1),
+          prev[j - 1] + cost,
+        );
+      }
+      for (var j = 0; j <= b.length; j++) {
+        prev[j] = curr[j];
+      }
+    }
+    return prev[b.length];
+  }
+
   _FieldVoteResult<String> _voteString(
     List<String?> values, {
     bool caseInsensitive = false,
@@ -248,11 +409,6 @@ class ScanConsensusTracker {
   }) {
     final counts = <String, int>{};
     final displayVariants = <String, Map<String, int>>{};
-    final consecutiveTail = _countConsecutiveTailStrings(
-      values,
-      caseInsensitive: caseInsensitive,
-      uppercase: uppercase,
-    );
 
     for (final raw in values) {
       if (raw == null || raw.trim().isEmpty) {
@@ -281,23 +437,11 @@ class ScanConsensusTracker {
     final bestKey = sortedKeys.first;
     final bestVotes = counts[bestKey]!;
 
-    final variants = displayVariants[bestKey]!;
-    final bestDisplay = (variants.keys.toList()
-          ..sort((a, b) => variants[b]!.compareTo(variants[a]!)))
-        .first;
-
+    final bestDisplay = _pickTopVariant(displayVariants[bestKey]!);
     final alternates = sortedKeys
         .skip(1)
-        .map((k) {
-          final v = displayVariants[k]!;
-          return (v.keys.toList()
-                ..sort((a, b) => v[b]!.compareTo(v[a]!)))
-              .first;
-        })
+        .map((k) => _pickTopVariant(displayVariants[k]!))
         .toList(growable: false);
-
-    final stabilized = bestVotes >= requiredMajorityVotes ||
-        (consecutiveTail.key == bestKey && consecutiveTail.count >= 2);
 
     return _FieldVoteResult<String>(
       field: ExtractedField<String>(
@@ -305,7 +449,7 @@ class ScanConsensusTracker {
         votes: bestVotes,
         alternates: alternates,
       ),
-      isStabilized: stabilized,
+      isStabilized: bestVotes >= requiredVotesToStabilize,
     );
   }
 
@@ -333,7 +477,7 @@ class ScanConsensusTracker {
     final dominantEntry = byLength.entries.toList()
       ..sort((a, b) => b.value.length.compareTo(a.value.length));
     final group = dominantEntry.first.value;
-    if (group.length < requiredMajorityVotes) {
+    if (group.length < charMajorityMinSamples) {
       return exactResult;
     }
 
@@ -392,52 +536,14 @@ class ScanConsensusTracker {
     final bestValue = sorted.first;
     final bestVotes = counts[bestValue]!;
 
-    var consecutiveTail = 0;
-    for (var i = values.length - 1; i >= 0; i--) {
-      if (values[i] == bestValue) {
-        consecutiveTail++;
-      } else {
-        break;
-      }
-    }
-
     return _FieldVoteResult<int>(
       field: ExtractedField<int>(
         value: bestValue,
         votes: bestVotes,
         alternates: sorted.skip(1).toList(growable: false),
       ),
-      isStabilized:
-          bestVotes >= requiredMajorityVotes || consecutiveTail >= 2,
+      isStabilized: bestVotes >= requiredVotesToStabilize,
     );
-  }
-
-  ({String? key, int count}) _countConsecutiveTailStrings(
-    List<String?> values, {
-    required bool caseInsensitive,
-    required bool uppercase,
-  }) {
-    String? tailKey;
-    var count = 0;
-    for (var i = values.length - 1; i >= 0; i--) {
-      final raw = values[i];
-      if (raw == null || raw.trim().isEmpty) {
-        break;
-      }
-      final trimmed = raw.trim();
-      final key = uppercase
-          ? trimmed.toUpperCase()
-          : (caseInsensitive ? trimmed.toLowerCase() : trimmed);
-      if (tailKey == null) {
-        tailKey = key;
-        count = 1;
-      } else if (tailKey == key) {
-        count++;
-      } else {
-        break;
-      }
-    }
-    return (key: tailKey, count: count);
   }
 }
 

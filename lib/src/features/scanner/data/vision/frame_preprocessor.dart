@@ -8,9 +8,11 @@ import '../../domain/entities/scan_mode.dart';
 import '../../domain/entities/scanner_failure.dart';
 import '../../domain/services/on_device_vision_engine.dart';
 
-const double kDefaultSharpnessThreshold = 80.0;
-const double kDefaultGlareThreshold = 0.14;
+const double kDefaultSharpnessThreshold = 40.0;
+const double kDefaultGlareThreshold = 0.30;
+const double kGlarePixelLuminanceThreshold = 252.0;
 const double kDarkRoiMeanLuminanceThreshold = 90.0;
+const double kCardCropPaddingNormalized = 0.04;
 const int kCroppedCardMaxEdgePx = 1024;
 const int kCroppedCardJpegQuality = 88;
 
@@ -49,6 +51,18 @@ class TriPassPayload {
   final VisionImagePayload? inverted;
 }
 
+class CroppedCardSnapshot {
+  const CroppedCardSnapshot({
+    required this.bgrBytes,
+    required this.width,
+    required this.height,
+  });
+
+  final Uint8List bgrBytes;
+  final int width;
+  final int height;
+}
+
 class RawFrameInput {
   const RawFrameInput({
     required this.planes,
@@ -64,7 +78,6 @@ class RawFrameInput {
     required this.encodePngForVision,
     this.sharpnessThreshold = kDefaultSharpnessThreshold,
     this.glareThreshold = kDefaultGlareThreshold,
-    this.includeDebugPngs = false,
   });
 
   final List<Uint8List> planes;
@@ -80,7 +93,6 @@ class RawFrameInput {
   final bool encodePngForVision;
   final double sharpnessThreshold;
   final double glareThreshold;
-  final bool includeDebugPngs;
 }
 
 class PreprocessedFrameResult {
@@ -89,26 +101,22 @@ class PreprocessedFrameResult {
     required this.glareRatio,
     required this.isBlurry,
     required this.isGlared,
-    this.croppedCardJpegBytes,
+    this.croppedCard,
     this.topStrip,
-    this.bottomLeftTriPass,
-    this.bottomRightTriPass,
+    this.bottomStripTriPass,
     this.slabBarcodePayload,
     this.slabLabelTriPass,
-    this.debugPngs = const {},
   });
 
   final double sharpnessScore;
   final double glareRatio;
   final bool isBlurry;
   final bool isGlared;
-  final Uint8List? croppedCardJpegBytes;
+  final CroppedCardSnapshot? croppedCard;
   final VisionImagePayload? topStrip;
-  final TriPassPayload? bottomLeftTriPass;
-  final TriPassPayload? bottomRightTriPass;
+  final TriPassPayload? bottomStripTriPass;
   final VisionImagePayload? slabBarcodePayload;
   final TriPassPayload? slabLabelTriPass;
-  final Map<String, Uint8List> debugPngs;
 }
 
 class FramePreprocessor {
@@ -128,6 +136,119 @@ class FramePreprocessor {
       );
     }
   }
+
+  /// Encodes the sharpest retained raw BGR card crop into a <= 1024px JPEG
+  /// (quality 88) once when consensus locks.
+  static Future<Uint8List> encodeCroppedCardJpeg(
+    CroppedCardSnapshot snapshot,
+  ) async {
+    try {
+      return await Isolate.run(() {
+        final mat = cv.Mat.fromList(
+          snapshot.height,
+          snapshot.width,
+          cv.MatType.CV_8UC3,
+          snapshot.bgrBytes,
+        );
+        try {
+          return _encodeCroppedCardJpegFromMat(mat);
+        } finally {
+          mat.dispose();
+        }
+      });
+    } catch (error) {
+      if (error is ScannerFailure) {
+        rethrow;
+      }
+      throw ScannerFailure(
+        kind: ScannerFailureKind.preprocessing,
+        message: 'Failed to encode cropped card JPEG: $error',
+        cause: error,
+      );
+    }
+  }
+
+  /// Encodes a raw BGR card crop to PNG on demand (when "Save Debug ROIs" is tapped).
+  static Future<Uint8List> encodeCroppedCardPng(
+    CroppedCardSnapshot snapshot,
+  ) async {
+    try {
+      return await Isolate.run(() {
+        final mat = cv.Mat.fromList(
+          snapshot.height,
+          snapshot.width,
+          cv.MatType.CV_8UC3,
+          snapshot.bgrBytes,
+        );
+        try {
+          return _encodePng(mat);
+        } finally {
+          mat.dispose();
+        }
+      });
+    } catch (error) {
+      if (error is ScannerFailure) {
+        rethrow;
+      }
+      throw ScannerFailure(
+        kind: ScannerFailureKind.preprocessing,
+        message: 'Failed to encode debug card PNG: $error',
+        cause: error,
+      );
+    }
+  }
+
+  /// Maps the on-screen viewfinder guide rectangle (rendered inside a
+  /// `FittedBox(fit: BoxFit.cover)` viewport) into padded pixel coordinates in
+  /// the upright rotated camera frame, adding `+4%` normalized padding on each
+  /// side clamped to `[0.0, 1.0]`.
+  static cv.Rect computePreviewToFrameCropRect({
+    required int frameWidth,
+    required int frameHeight,
+    required double previewAspectRatio,
+    required NormalizedRect guide,
+    double paddingNormalized = kCardCropPaddingNormalized,
+  }) {
+    final frameAspect = frameWidth / frameHeight;
+    late double visibleW;
+    late double visibleH;
+    late double offsetX;
+    late double offsetY;
+
+    if (frameAspect > previewAspectRatio) {
+      // Camera frame is wider than viewport: BoxFit.cover crops left/right evenly.
+      visibleH = frameHeight.toDouble();
+      visibleW = visibleH * previewAspectRatio;
+      offsetX = (frameWidth - visibleW) / 2.0;
+      offsetY = 0.0;
+    } else {
+      // Camera frame is taller than viewport: BoxFit.cover crops top/bottom evenly.
+      visibleW = frameWidth.toDouble();
+      visibleH = visibleW / previewAspectRatio;
+      offsetX = 0.0;
+      offsetY = (frameHeight - visibleH) / 2.0;
+    }
+
+    final normLeft = (offsetX + guide.left * visibleW) / frameWidth;
+    final normTop = (offsetY + guide.top * visibleH) / frameHeight;
+    final normRight =
+        (offsetX + (guide.left + guide.width) * visibleW) / frameWidth;
+    final normBottom =
+        (offsetY + (guide.top + guide.height) * visibleH) / frameHeight;
+
+    final paddedLeft = (normLeft - paddingNormalized).clamp(0.0, 1.0);
+    final paddedTop = (normTop - paddingNormalized).clamp(0.0, 1.0);
+    final paddedRight = (normRight + paddingNormalized).clamp(0.0, 1.0);
+    final paddedBottom = (normBottom + paddingNormalized).clamp(0.0, 1.0);
+
+    final x = (paddedLeft * frameWidth).round().clamp(0, frameWidth - 2);
+    final y = (paddedTop * frameHeight).round().clamp(0, frameHeight - 2);
+    final right =
+        (paddedRight * frameWidth).round().clamp(x + 2, frameWidth);
+    final bottom =
+        (paddedBottom * frameHeight).round().clamp(y + 2, frameHeight);
+    return cv.Rect(x, y, right - x, bottom - y);
+  }
 }
 
 PreprocessedFrameResult _processInIsolate(RawFrameInput input) {
@@ -139,7 +260,7 @@ PreprocessedFrameResult _processInIsolate(RawFrameInput input) {
 
   try {
     rotated = _rotateToUpright(rawBgr, input.sensorOrientation);
-    final guideRect = _computeGuidePixelRect(
+    final guideRect = FramePreprocessor.computePreviewToFrameCropRect(
       frameWidth: rotated.cols,
       frameHeight: rotated.rows,
       previewAspectRatio: input.previewAspectRatio,
@@ -162,11 +283,11 @@ PreprocessedFrameResult _processInIsolate(RawFrameInput input) {
     }
 
     // Glare Gate on the active text ROI:
-    // - Raw mode: bottom collector-number strip (y: 0.87–0.99, x: 0.02–0.98)
-    // - Graded mode: slab label (y: 0.00–0.25, x: 0.03–0.97)
+    // - Raw mode: full-width bottomStrip (y: 0.82–1.00, x: 0.00–1.00)
+    // - Graded mode: padded slabLabel (y: 0.00–0.28, x: 0.02–0.98)
     final activeRoiRect = input.mode == ScanMode.graded
-        ? _percentRect(cardMat, 0.03, 0.00, 0.97, 0.25)
-        : _percentRect(cardMat, 0.02, 0.87, 0.98, 0.99);
+        ? _percentRect(cardMat, 0.02, 0.00, 0.98, 0.28)
+        : _percentRect(cardMat, 0.00, 0.82, 1.00, 1.00);
     final glareRatio = _computeGlareRatio(grayCard, activeRoiRect);
 
     if (glareRatio > input.glareThreshold) {
@@ -178,11 +299,7 @@ PreprocessedFrameResult _processInIsolate(RawFrameInput input) {
       );
     }
 
-    final croppedCardJpegBytes = _encodeCroppedCardJpeg(cardMat);
-    final debugPngs = <String, Uint8List>{};
-    if (input.includeDebugPngs) {
-      debugPngs['cropped_card.png'] = _encodePng(cardMat);
-    }
+    final croppedCard = _captureCardSnapshot(cardMat);
 
     if (input.mode == ScanMode.graded) {
       final slabCrop = cardMat.region(activeRoiRect);
@@ -196,32 +313,27 @@ PreprocessedFrameResult _processInIsolate(RawFrameInput input) {
         final slabTriPass = _buildTriPassPayload(
           slabCrop,
           encodePng: input.encodePngForVision,
-          debugKeyPrefix: 'slab_label',
-          debugPngs: input.includeDebugPngs ? debugPngs : null,
         );
         return PreprocessedFrameResult(
           sharpnessScore: sharpnessScore,
           glareRatio: glareRatio,
           isBlurry: false,
           isGlared: false,
-          croppedCardJpegBytes: croppedCardJpegBytes,
+          croppedCard: croppedCard,
           slabBarcodePayload: slabBarcodePayload,
           slabLabelTriPass: slabTriPass,
-          debugPngs: debugPngs,
         );
       } finally {
         slabCrop.dispose();
       }
     }
 
-    // Raw mode ROIs
-    final topRect = _percentRect(cardMat, 0.04, 0.00, 0.96, 0.14);
-    final blRect = _percentRect(cardMat, 0.02, 0.87, 0.52, 0.99);
-    final brRect = _percentRect(cardMat, 0.48, 0.87, 0.98, 0.99);
+    // Raw mode widened & unified ROIs
+    final topRect = _percentRect(cardMat, 0.02, 0.00, 0.98, 0.20);
+    final bottomRect = activeRoiRect;
 
     final topMat = cardMat.region(topRect);
-    final blMat = cardMat.region(blRect);
-    final brMat = cardMat.region(brRect);
+    final bottomMat = cardMat.region(bottomRect);
 
     try {
       final topPayload = _matToPayload(
@@ -230,21 +342,9 @@ PreprocessedFrameResult _processInIsolate(RawFrameInput input) {
         encodePng: input.encodePngForVision,
         minDimension: 32,
       );
-      if (input.includeDebugPngs) {
-        debugPngs['top_strip.png'] = _encodePng(topMat);
-      }
-
-      final blTriPass = _buildTriPassPayload(
-        blMat,
+      final bottomTriPass = _buildTriPassPayload(
+        bottomMat,
         encodePng: input.encodePngForVision,
-        debugKeyPrefix: 'bottom_left',
-        debugPngs: input.includeDebugPngs ? debugPngs : null,
-      );
-      final brTriPass = _buildTriPassPayload(
-        brMat,
-        encodePng: input.encodePngForVision,
-        debugKeyPrefix: 'bottom_right',
-        debugPngs: input.includeDebugPngs ? debugPngs : null,
       );
 
       return PreprocessedFrameResult(
@@ -252,16 +352,13 @@ PreprocessedFrameResult _processInIsolate(RawFrameInput input) {
         glareRatio: glareRatio,
         isBlurry: false,
         isGlared: false,
-        croppedCardJpegBytes: croppedCardJpegBytes,
+        croppedCard: croppedCard,
         topStrip: topPayload,
-        bottomLeftTriPass: blTriPass,
-        bottomRightTriPass: brTriPass,
-        debugPngs: debugPngs,
+        bottomStripTriPass: bottomTriPass,
       );
     } finally {
       topMat.dispose();
-      blMat.dispose();
-      brMat.dispose();
+      bottomMat.dispose();
     }
   } finally {
     lap?.dispose();
@@ -274,11 +371,43 @@ PreprocessedFrameResult _processInIsolate(RawFrameInput input) {
   }
 }
 
+CroppedCardSnapshot _captureCardSnapshot(cv.Mat cardMat) {
+  final maxDim = math.max(cardMat.cols, cardMat.rows);
+  cv.Mat? resized;
+  cv.Mat? continuousClone;
+  try {
+    final targetMat = maxDim > kCroppedCardMaxEdgePx
+        ? (resized = cv.resize(
+            cardMat,
+            (
+              (cardMat.cols * kCroppedCardMaxEdgePx / maxDim).round(),
+              (cardMat.rows * kCroppedCardMaxEdgePx / maxDim).round(),
+            ),
+            interpolation: cv.INTER_AREA,
+          ))
+        : (cardMat.isContinuous ? cardMat : (continuousClone = cardMat.clone()));
+
+    return CroppedCardSnapshot(
+      bgrBytes: Uint8List.fromList(targetMat.data),
+      width: targetMat.cols,
+      height: targetMat.rows,
+    );
+  } finally {
+    continuousClone?.dispose();
+    resized?.dispose();
+  }
+}
+
 double _computeGlareRatio(cv.Mat grayCard, cv.Rect roiRect) {
   final roiGray = grayCard.region(roiRect);
   cv.Mat? glareMask;
   try {
-    final (_, mask) = cv.threshold(roiGray, 245, 255, cv.THRESH_BINARY);
+    final (_, mask) = cv.threshold(
+      roiGray,
+      kGlarePixelLuminanceThreshold,
+      255,
+      cv.THRESH_BINARY,
+    );
     glareMask = mask;
     final totalPixels = roiGray.rows * roiGray.cols;
     if (totalPixels <= 0) {
@@ -295,11 +424,9 @@ double _computeGlareRatio(cv.Mat grayCard, cv.Rect roiRect) {
 TriPassPayload _buildTriPassPayload(
   cv.Mat crop, {
   required bool encodePng,
-  required String debugKeyPrefix,
-  Map<String, Uint8List>? debugPngs,
 }) {
-  cv.Mat? raw25x;
-  cv.Mat? gray25x;
+  cv.Mat? raw2x;
+  cv.Mat? gray2x;
   cv.CLAHE? clahe;
   cv.Mat? claheMat;
   cv.Mat? blurred;
@@ -307,25 +434,22 @@ TriPassPayload _buildTriPassPayload(
   cv.Mat? inverted;
 
   try {
-    raw25x = cv.resize(
+    raw2x = cv.resize(
       crop,
       (0, 0),
-      fx: 2.5,
-      fy: 2.5,
+      fx: 2.0,
+      fy: 2.0,
       interpolation: cv.INTER_CUBIC,
     );
-    gray25x = cv.cvtColor(raw25x, cv.COLOR_BGR2GRAY);
+    gray2x = cv.cvtColor(raw2x, cv.COLOR_BGR2GRAY);
     final rawGrayPayload = _matToPayload(
-      gray25x,
+      gray2x,
       isGray: true,
       encodePng: encodePng,
     );
-    if (debugPngs != null) {
-      debugPngs['${debugKeyPrefix}_raw.png'] = _encodePng(gray25x);
-    }
 
     clahe = cv.CLAHE.create(2.0, (8, 8));
-    claheMat = clahe.apply(gray25x);
+    claheMat = clahe.apply(gray2x);
     blurred = cv.gaussianBlur(claheMat, (0, 0), 1.2);
     enhanced = cv.addWeighted(claheMat, 1.5, blurred, -0.5, 0.0);
     final clahePayload = _matToPayload(
@@ -333,22 +457,16 @@ TriPassPayload _buildTriPassPayload(
       isGray: true,
       encodePng: encodePng,
     );
-    if (debugPngs != null) {
-      debugPngs['${debugKeyPrefix}_clahe.png'] = _encodePng(enhanced);
-    }
 
-    final meanLuminance = cv.mean(gray25x).val1;
+    final meanLuminance = cv.mean(gray2x).val1;
     VisionImagePayload? invertedPayload;
     if (meanLuminance < kDarkRoiMeanLuminanceThreshold) {
-      inverted = cv.bitwiseNOT(gray25x);
+      inverted = cv.bitwiseNOT(gray2x);
       invertedPayload = _matToPayload(
         inverted,
         isGray: true,
         encodePng: encodePng,
       );
-      if (debugPngs != null) {
-        debugPngs['${debugKeyPrefix}_inverted.png'] = _encodePng(inverted);
-      }
     }
 
     return TriPassPayload(
@@ -363,12 +481,12 @@ TriPassPayload _buildTriPassPayload(
     blurred?.dispose();
     claheMat?.dispose();
     clahe?.dispose();
-    gray25x?.dispose();
-    raw25x?.dispose();
+    gray2x?.dispose();
+    raw2x?.dispose();
   }
 }
 
-Uint8List _encodeCroppedCardJpeg(cv.Mat cardMat) {
+Uint8List _encodeCroppedCardJpegFromMat(cv.Mat cardMat) {
   final maxDim = math.max(cardMat.cols, cardMat.rows);
   cv.Mat? resized;
   final params = cv.VecI32.fromList([
@@ -597,37 +715,6 @@ cv.Mat _rotateToUpright(cv.Mat src, int sensorOrientation) {
     default:
       return src;
   }
-}
-
-cv.Rect _computeGuidePixelRect({
-  required int frameWidth,
-  required int frameHeight,
-  required double previewAspectRatio,
-  required NormalizedRect guide,
-}) {
-  final frameAspect = frameWidth / frameHeight;
-  late double visibleW;
-  late double visibleH;
-  late double offsetX;
-  late double offsetY;
-
-  if (frameAspect > previewAspectRatio) {
-    visibleH = frameHeight.toDouble();
-    visibleW = visibleH * previewAspectRatio;
-    offsetX = (frameWidth - visibleW) / 2.0;
-    offsetY = 0.0;
-  } else {
-    visibleW = frameWidth.toDouble();
-    visibleH = visibleW / previewAspectRatio;
-    offsetX = 0.0;
-    offsetY = (frameHeight - visibleH) / 2.0;
-  }
-
-  final x = (offsetX + guide.left * visibleW).round().clamp(0, frameWidth - 2);
-  final y = (offsetY + guide.top * visibleH).round().clamp(0, frameHeight - 2);
-  final w = (guide.width * visibleW).round().clamp(2, frameWidth - x);
-  final h = (guide.height * visibleH).round().clamp(2, frameHeight - y);
-  return cv.Rect(x, y, w, h);
 }
 
 cv.Rect _percentRect(
