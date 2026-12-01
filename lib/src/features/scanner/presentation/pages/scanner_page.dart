@@ -215,7 +215,7 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
         height: guide.height,
       ),
       mode: mode,
-      encodePngForVision: true,
+      captureDebugSnapshot: false,
     );
   }
 

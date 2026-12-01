@@ -14,21 +14,12 @@ class AppleVisionEngine implements OnDeviceVisionEngine {
 
   @override
   Future<List<OcrTextBlock>> recognizeText(VisionImagePayload image) async {
-    final bytes = image.encodedPngBytes;
-    if (bytes == null || bytes.isEmpty) {
-      throw const ScannerFailure(
-        kind: ScannerFailureKind.vision,
-        message: 'Apple Vision OCR requires encoded image bytes.',
-      );
-    }
+    final args = _buildArgs(image, includeUsesLanguageCorrection: true);
 
     try {
       final result = await _channel.invokeListMethod<Map<dynamic, dynamic>>(
         'recognizeText',
-        <String, Object?>{
-          'imageBytes': bytes,
-          'usesLanguageCorrection': false,
-        },
+        args,
       );
       if (result == null) {
         return const [];
@@ -48,18 +39,12 @@ class AppleVisionEngine implements OnDeviceVisionEngine {
 
   @override
   Future<List<String>> detectBarcodes(VisionImagePayload image) async {
-    final bytes = image.encodedPngBytes;
-    if (bytes == null || bytes.isEmpty) {
-      throw const ScannerFailure(
-        kind: ScannerFailureKind.vision,
-        message: 'Apple Vision barcode detection requires encoded image bytes.',
-      );
-    }
+    final args = _buildArgs(image, includeUsesLanguageCorrection: false);
 
     try {
       final result = await _channel.invokeListMethod<String>(
         'detectBarcodes',
-        <String, Object?>{'imageBytes': bytes},
+        args,
       );
       return result ?? const [];
     } on PlatformException catch (error) {
@@ -69,6 +54,39 @@ class AppleVisionEngine implements OnDeviceVisionEngine {
         cause: error,
       );
     }
+  }
+
+  Map<String, Object?> _buildArgs(
+    VisionImagePayload image, {
+    required bool includeUsesLanguageCorrection,
+  }) {
+    final yLength = image.width * image.height;
+    final grayBytes = image.grayBytes ??
+        ((image.nv21Bytes != null && image.nv21Bytes!.length >= yLength)
+            ? Uint8List.sublistView(image.nv21Bytes!, 0, yLength)
+            : null);
+
+    if (grayBytes != null && grayBytes.isNotEmpty) {
+      return <String, Object?>{
+        'grayBytes': grayBytes,
+        'width': image.width,
+        'height': image.height,
+        if (includeUsesLanguageCorrection) 'usesLanguageCorrection': false,
+      };
+    }
+
+    final encoded = image.encodedPngBytes;
+    if (encoded != null && encoded.isNotEmpty) {
+      return <String, Object?>{
+        'imageBytes': encoded,
+        if (includeUsesLanguageCorrection) 'usesLanguageCorrection': false,
+      };
+    }
+
+    throw const ScannerFailure(
+      kind: ScannerFailureKind.vision,
+      message: 'Apple Vision requires grayscale or encoded image bytes.',
+    );
   }
 
   @override

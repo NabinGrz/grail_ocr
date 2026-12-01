@@ -29,29 +29,68 @@ import Vision
   }
 
   private func handleVisionCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-    guard let args = call.arguments as? [String: Any],
-          let typedData = args["imageBytes"] as? FlutterStandardTypedData else {
+    guard let args = call.arguments as? [String: Any] else {
       result(FlutterError(
         code: "INVALID_ARGUMENTS",
-        message: "Expected 'imageBytes' FlutterStandardTypedData argument.",
+        message: "Expected dictionary arguments.",
         details: nil
       ))
       return
     }
 
-    let imageData = typedData.data
+    let handler: VNImageRequestHandler
+    if let grayTypedData = args["grayBytes"] as? FlutterStandardTypedData,
+       let width = args["width"] as? Int,
+       let height = args["height"] as? Int,
+       width > 0,
+       height > 0,
+       grayTypedData.data.count >= width * height,
+       let cgImage = makeGrayCGImage(data: grayTypedData.data, width: width, height: height) {
+      handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+    } else if let typedData = args["imageBytes"] as? FlutterStandardTypedData {
+      handler = VNImageRequestHandler(data: typedData.data, options: [:])
+    } else {
+      result(FlutterError(
+        code: "INVALID_ARGUMENTS",
+        message: "Expected 'grayBytes' (with width/height) or 'imageBytes'.",
+        details: nil
+      ))
+      return
+    }
+
     switch call.method {
     case "recognizeText":
-      recognizeText(data: imageData, result: result)
+      recognizeText(handler: handler, result: result)
     case "detectBarcodes":
-      detectBarcodes(data: imageData, result: result)
+      detectBarcodes(handler: handler, result: result)
     default:
       result(FlutterMethodNotImplemented)
     }
   }
 
+  private func makeGrayCGImage(data: Data, width: Int, height: Int) -> CGImage? {
+    let requiredBytes = width * height
+    let slice = data.prefix(requiredBytes)
+    guard let provider = CGDataProvider(data: slice as CFData) else {
+      return nil
+    }
+    return CGImage(
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bitsPerPixel: 8,
+      bytesPerRow: width,
+      space: CGColorSpaceCreateDeviceGray(),
+      bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+      provider: provider,
+      decode: nil,
+      shouldInterpolate: false,
+      intent: .defaultIntent
+    )
+  }
+
   private func recognizeText(
-    data: Data,
+    handler: VNImageRequestHandler,
     result: @escaping FlutterResult
   ) {
     visionQueue.async {
@@ -60,7 +99,6 @@ import Vision
       request.usesLanguageCorrection = false
       request.recognitionLanguages = ["en-US"]
 
-      let handler = VNImageRequestHandler(data: data, options: [:])
       do {
         try handler.perform([request])
         let blocks: [[String: Any]] = (request.results ?? []).compactMap { observation in
@@ -96,12 +134,11 @@ import Vision
     }
   }
 
-  private func detectBarcodes(data: Data, result: @escaping FlutterResult) {
+  private func detectBarcodes(handler: VNImageRequestHandler, result: @escaping FlutterResult) {
     visionQueue.async {
       let request = VNDetectBarcodesRequest()
       request.symbologies = [.qr, .code128, .code39]
 
-      let handler = VNImageRequestHandler(data: data, options: [:])
       do {
         try handler.perform([request])
         let payloads = (request.results ?? []).compactMap { $0.payloadStringValue }

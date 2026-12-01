@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -13,6 +14,8 @@ import 'package:grail_ocr/src/features/scanner/domain/parsers/top_strip_parser.d
 import 'package:grail_ocr/src/features/scanner/domain/services/card_scan_pipeline.dart';
 import 'package:grail_ocr/src/features/scanner/domain/services/on_device_vision_engine.dart';
 import 'package:grail_ocr/src/features/scanner/domain/services/scan_consensus_tracker.dart';
+import 'package:grail_ocr/src/features/scanner/presentation/bloc/scanner_cubit.dart';
+import 'package:opencv_dart/opencv_dart.dart' as cv;
 
 class _StubVisionEngine implements OnDeviceVisionEngine {
   _StubVisionEngine(this.handler);
@@ -44,6 +47,7 @@ RawFrameInput _buildSyntheticYuvFrame({
   int lightY = 180,
   int checkerStep = 4,
   bool flatBlur = false,
+  bool captureDebugSnapshot = false,
 }) {
   final y = Uint8List(width * height);
   final uvLen = (width ~/ 2) * (height ~/ 2);
@@ -78,7 +82,7 @@ RawFrameInput _buildSyntheticYuvFrame({
       height: 0.50,
     ),
     mode: ScanMode.raw,
-    encodePngForVision: true,
+    captureDebugSnapshot: captureDebugSnapshot,
   );
 }
 
@@ -118,7 +122,7 @@ RawFrameInput _buildSyntheticBgraFrame({
       height: 0.50,
     ),
     mode: ScanMode.raw,
-    encodePngForVision: true,
+    captureDebugSnapshot: false,
   );
 }
 
@@ -404,6 +408,79 @@ void main() {
       expect(blurry.isBlurry, isTrue);
       expect(blurry.sharpnessScore, lessThan(40.0));
     });
+
+    test('maps upright rotated crop rect back to raw sensor coordinates for 0/90/180/270', () {
+      final rot90 = cv.Rect(100, 200, 400, 600);
+      final raw90 = FramePreprocessor.rotatedRectToRawRect(
+        rot90,
+        rawWidth: 1280,
+        rawHeight: 720,
+        sensorOrientation: 90,
+      );
+      expect(raw90.x, 200);
+      expect(raw90.y, 720 - (100 + 400));
+      expect(raw90.width, 600);
+      expect(raw90.height, 400);
+
+      final raw270 = FramePreprocessor.rotatedRectToRawRect(
+        rot90,
+        rawWidth: 1280,
+        rawHeight: 720,
+        sensorOrientation: 270,
+      );
+      expect(raw270.x, 1280 - (200 + 600));
+      expect(raw270.y, 100);
+      expect(raw270.width, 600);
+      expect(raw270.height, 400);
+
+      final raw180 = FramePreprocessor.rotatedRectToRawRect(
+        cv.Rect(50, 80, 300, 500),
+        rawWidth: 720,
+        rawHeight: 1280,
+        sensorOrientation: 180,
+      );
+      expect(raw180.x, 720 - (50 + 300));
+      expect(raw180.y, 1280 - (80 + 500));
+      expect(raw180.width, 300);
+      expect(raw180.height, 500);
+    });
+
+    test('produces even-dimension NV21 payloads with zero PNG encoding unless captureDebugSnapshot is true', () async {
+      const preprocessor = FramePreprocessor();
+
+      final fastResult = await preprocessor.process(_buildSyntheticYuvFrame());
+      final top = fastResult.topStrip!;
+      final botRaw = fastResult.bottomStripTriPass!.rawGray;
+
+      expect(top.encodedPngBytes, isNull);
+      expect(botRaw.encodedPngBytes, isNull);
+      expect(top.width.isEven, isTrue);
+      expect(top.height.isEven, isTrue);
+      expect(botRaw.width.isEven, isTrue);
+      expect(botRaw.height.isEven, isTrue);
+      expect(top.nv21Bytes?.length, top.width * top.height * 3 ~/ 2);
+      expect(top.grayBytes?.length, top.width * top.height);
+      expect(botRaw.nv21Bytes?.length, botRaw.width * botRaw.height * 3 ~/ 2);
+      expect(botRaw.grayBytes?.length, botRaw.width * botRaw.height);
+
+      // Verify neutral chroma (0x80 == 128) in trailing UV section of NV21.
+      final ySize = botRaw.width * botRaw.height;
+      expect(botRaw.nv21Bytes![ySize], 128);
+      expect(botRaw.nv21Bytes!.last, 128);
+
+      // Deferred color JPEG still encodes cleanly when lock is triggered.
+      final jpeg = await FramePreprocessor.encodeCroppedCardJpeg(
+        fastResult.croppedCard!,
+      );
+      expect(jpeg, isNotEmpty);
+
+      // On-demand debug snapshot attaches PNG bytes.
+      final snapshotResult = await preprocessor.process(
+        _buildSyntheticYuvFrame(captureDebugSnapshot: true),
+      );
+      expect(snapshotResult.topStrip?.encodedPngBytes, isNotEmpty);
+      expect(snapshotResult.bottomStripTriPass?.rawGray.encodedPngBytes, isNotEmpty);
+    });
   });
 
   group('CardScanPipeline Pass Execution', () {
@@ -511,8 +588,154 @@ void main() {
         );
         expect(vision.ocrCallCount, 3);
         expect(outcome.debugMetrics.activeBottomPass, 'inverted');
+        expect(outcome.debugMetrics.ocrPasses, 3);
+        expect(outcome.debugMetrics.parsedName, 'Umbreon VMAX');
+        expect(outcome.debugMetrics.parsedNumber, '215/203');
         expect(outcome.extractionResult?.collectorNumber, '215/203');
         expect(outcome.extractionResult?.setCode, 'EVS');
+      },
+    );
+
+    test(
+      'skips fallback passes on unaligned frames with empty topStrip and reports stage telemetry',
+      () async {
+        final vision = _StubVisionEngine((_, _) => const []);
+        final pipeline = CardScanPipeline(
+          preprocessor: const FramePreprocessor(),
+          visionEngine: vision,
+        );
+
+        final outcome = await pipeline.processFrame(_buildSyntheticYuvFrame());
+        expect(vision.ocrCallCount, 2);
+        expect(outcome.debugMetrics.ocrPasses, 2);
+        expect(outcome.debugMetrics.prepMs, greaterThanOrEqualTo(0));
+        expect(outcome.debugMetrics.ocrMs, greaterThanOrEqualTo(0));
+        expect(outcome.debugMetrics.latencyMs, greaterThanOrEqualTo(0));
+        expect(outcome.debugMetrics.activeBottomPass, 'raw');
+      },
+    );
+
+    test(
+      'caps fallback to at most 1 pass per frame even when both passes miss',
+      () async {
+        final vision = _StubVisionEngine((callIdx, _) {
+          if (callIdx == 0) {
+            return const [
+              OcrTextBlock(
+                text: 'Pikachu',
+                left: 0.1,
+                top: 0.2,
+                width: 0.3,
+                height: 0.3,
+              ),
+              OcrTextBlock(
+                text: 'HP 60',
+                left: 0.7,
+                top: 0.2,
+                width: 0.2,
+                height: 0.3,
+              ),
+            ];
+          }
+          return const [
+            OcrTextBlock(
+              text: 'UNREADABLE',
+              left: 0.1,
+              top: 0.3,
+              width: 0.2,
+              height: 0.2,
+            ),
+          ];
+        });
+        final pipeline = CardScanPipeline(
+          preprocessor: const FramePreprocessor(),
+          visionEngine: vision,
+        );
+
+        final outcome = await pipeline.processFrame(_buildSyntheticYuvFrame());
+        expect(vision.ocrCallCount, 3);
+        expect(outcome.debugMetrics.ocrPasses, 3);
+        expect(outcome.debugMetrics.activeBottomPass, 'clahe');
+      },
+    );
+
+    test(
+      'ScannerCubit encodes debug PNGs only on one-shot captureDebugSnapshotNextFrame',
+      () async {
+        final tempRoot = await Directory.systemTemp.createTemp('grail_cubit_test_');
+        addTearDown(() async {
+          if (await tempRoot.exists()) {
+            await tempRoot.delete(recursive: true);
+          }
+        });
+
+        final vision = _StubVisionEngine((callIdx, _) {
+          if (callIdx % 2 == 0) {
+            return const [
+              OcrTextBlock(
+                text: 'Pikachu',
+                left: 0.1,
+                top: 0.2,
+                width: 0.3,
+                height: 0.3,
+              ),
+              OcrTextBlock(
+                text: 'HP 60',
+                left: 0.7,
+                top: 0.2,
+                width: 0.2,
+                height: 0.3,
+              ),
+            ];
+          }
+          return const [
+            OcrTextBlock(
+              text: 'NOISE',
+              left: 0.1,
+              top: 0.3,
+              width: 0.2,
+              height: 0.2,
+            ),
+          ];
+        });
+
+        final cubit = ScannerCubit(
+          pipeline: CardScanPipeline(
+            preprocessor: const FramePreprocessor(),
+            visionEngine: vision,
+          ),
+          consensusTracker: ScanConsensusTracker(),
+          minFrameInterval: Duration.zero,
+          hapticFeedback: () async {},
+          tempDirectoryProvider: () async => tempRoot,
+        );
+        addTearDown(cubit.close);
+
+        cubit.setCameraReady(true);
+        cubit.toggleDebugOverlay();
+
+        // Normal frame with debug overlay open -> zero PNG capture
+        await cubit.processCameraFrame(_buildSyntheticYuvFrame);
+        expect(cubit.captureDebugSnapshotNextFrame, isFalse);
+        expect(cubit.state.savedDebugRoisPath, isNull);
+
+        // One-shot trigger -> next sharp frame writes PNGs and clears flag
+        cubit.saveDebugRois();
+        expect(cubit.captureDebugSnapshotNextFrame, isTrue);
+
+        await cubit.processCameraFrame(_buildSyntheticYuvFrame);
+        expect(cubit.captureDebugSnapshotNextFrame, isFalse);
+        expect(cubit.state.savedDebugRoisPath, isNotNull);
+        final savedDir = Directory(cubit.state.savedDebugRoisPath!);
+        expect(await savedDir.exists(), isTrue);
+        expect(
+          await File('${savedDir.path}/cropped_card.png').exists(),
+          isTrue,
+        );
+        expect(
+          await File('${savedDir.path}/top_strip.png').exists(),
+          isTrue,
+        );
       },
     );
   });

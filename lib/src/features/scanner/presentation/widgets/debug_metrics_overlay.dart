@@ -8,7 +8,7 @@ class DebugMetricsOverlay extends StatelessWidget {
     required this.metrics,
     required this.consensusReason,
     required this.onSaveDebugRois,
-    this.hasDebugSnapshots = false,
+    this.hasDebugSnapshots = true,
     this.savedDebugRoisPath,
   });
 
@@ -62,8 +62,7 @@ class DebugMetricsOverlay extends StatelessWidget {
                 Expanded(
                   child: Text(
                     '[$gateLabel] Sharp: ${metrics.sharpnessScore.toStringAsFixed(1)} | '
-                    'Glare: ${(metrics.glareRatio * 100).toStringAsFixed(1)}% | '
-                    '${metrics.latencyMs} ms',
+                    'Glare: ${(metrics.glareRatio * 100).toStringAsFixed(1)}%',
                     style: TextStyle(
                       color: (metrics.rejectedByBlurGate ||
                               metrics.rejectedByGlareGate)
@@ -74,7 +73,7 @@ class DebugMetricsOverlay extends StatelessWidget {
                   ),
                 ),
                 TextButton.icon(
-                  onPressed: hasDebugSnapshots ? onSaveDebugRois : null,
+                  onPressed: onSaveDebugRois,
                   style: TextButton.styleFrom(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 8,
@@ -91,6 +90,15 @@ class DebugMetricsOverlay extends StatelessWidget {
                   ),
                 ),
               ],
+            ),
+            Text(
+              'Timing: prep ${metrics.prepMs}ms | ocr ${metrics.ocrMs}ms '
+              '(${metrics.ocrPasses}p) | total ${metrics.latencyMs}ms',
+            ),
+            Text(
+              'Parsed: name=${metrics.parsedName ?? "?"} | #=${metrics.parsedNumber ?? "?"}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
             ),
             if (metrics.activeBottomPass != null)
               Text('Bottom pass: ${metrics.activeBottomPass}'),

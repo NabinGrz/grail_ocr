@@ -102,6 +102,11 @@ void main() {
               sharpnessScore: 128.4,
               glareRatio: 0.035,
               activeBottomPass: 'clahe',
+              parsedName: 'Charizard ex',
+              parsedNumber: '125/197',
+              prepMs: 12,
+              ocrMs: 30,
+              ocrPasses: 2,
               fieldVotes: [
                 FieldVoteProgress(
                   label: 'Name',
@@ -122,6 +127,8 @@ void main() {
     );
 
     expect(find.textContaining('Glare: 3.5%'), findsOneWidget);
+    expect(find.textContaining('Timing: prep 12ms | ocr 30ms (2p) | total 42ms'), findsOneWidget);
+    expect(find.textContaining('Parsed: name=Charizard ex | #=125/197'), findsOneWidget);
     expect(find.textContaining('Bottom pass: clahe'), findsOneWidget);
     expect(find.text('Save Debug ROIs'), findsOneWidget);
     expect(find.textContaining('/tmp/grail_debug_rois_1'), findsOneWidget);

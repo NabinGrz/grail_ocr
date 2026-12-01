@@ -32,7 +32,9 @@ class ScannerCubit extends Cubit<ScannerState> {
 
   bool _isInferenceActive = false;
   DateTime _lastProcessedAt = DateTime.fromMillisecondsSinceEpoch(0);
-  DebugFrameArtifacts? _latestDebugArtifacts;
+  bool _captureDebugSnapshotNextFrame = false;
+
+  bool get captureDebugSnapshotNextFrame => _captureDebugSnapshotNextFrame;
 
   void setCameraReady(bool ready) {
     emit(state.copyWith(isCameraReady: ready, clearFailure: true));
@@ -51,14 +53,13 @@ class ScannerCubit extends Cubit<ScannerState> {
       return;
     }
     _consensusTracker.reset();
-    _latestDebugArtifacts = null;
+    _captureDebugSnapshotNextFrame = false;
     emit(
       state.copyWith(
         mode: mode,
         clearLockedData: true,
         clearNonBlockingHint: true,
         clearSavedDebugRoisPath: true,
-        hasDebugSnapshots: false,
         consensusReason: '',
         debugMetrics: const ScannerDebugMetrics(),
         clearFailure: true,
@@ -73,12 +74,11 @@ class ScannerCubit extends Cubit<ScannerState> {
   void toggleDebugOverlay() {
     final next = !state.showDebugOverlay;
     if (!next) {
-      _latestDebugArtifacts = null;
+      _captureDebugSnapshotNextFrame = false;
     }
     emit(
       state.copyWith(
         showDebugOverlay: next,
-        hasDebugSnapshots: next && _latestDebugArtifacts != null,
         clearSavedDebugRoisPath: !next,
       ),
     );
@@ -101,66 +101,47 @@ class ScannerCubit extends Cubit<ScannerState> {
     );
   }
 
-  Future<void> saveDebugRois() async {
-    final artifacts = _latestDebugArtifacts;
-    if (artifacts == null ||
-        (artifacts.croppedCard == null && artifacts.roiPngs.isEmpty)) {
-      emit(
-        state.copyWith(
-          nonBlockingHint: 'No sharp ROI frame captured yet to save.',
-        ),
+  /// Arm one-shot debug snapshot encoding for the next sharp camera frame so
+  /// normal scanning with the debug overlay open incurs zero PNG overhead.
+  void saveDebugRois() {
+    _captureDebugSnapshotNextFrame = true;
+    emit(
+      state.copyWith(
+        clearSavedDebugRoisPath: true,
+        nonBlockingHint: 'Capturing debug ROIs on next sharp frame...',
+        clearFailure: true,
+      ),
+    );
+  }
+
+  Future<String> _writeDebugArtifacts(DebugFrameArtifacts artifacts) async {
+    final tempDir = await _tempDirectoryProvider();
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final outDir = Directory(p.join(tempDir.path, 'grail_debug_rois_$ts'));
+    await outDir.create(recursive: true);
+
+    if (artifacts.croppedCard != null) {
+      final cardPng = await FramePreprocessor.encodeCroppedCardPng(
+        artifacts.croppedCard!,
       );
-      return;
+      await File(p.join(outDir.path, 'cropped_card.png')).writeAsBytes(
+        cardPng,
+        flush: true,
+      );
     }
 
-    try {
-      final tempDir = await _tempDirectoryProvider();
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      final outDir = Directory(p.join(tempDir.path, 'grail_debug_rois_$ts'));
-      await outDir.create(recursive: true);
-
-      if (artifacts.croppedCard != null) {
-        final cardPng = await FramePreprocessor.encodeCroppedCardPng(
-          artifacts.croppedCard!,
-        );
-        await File(p.join(outDir.path, 'cropped_card.png')).writeAsBytes(
-          cardPng,
-          flush: true,
-        );
-      }
-
-      for (final entry in artifacts.roiPngs.entries) {
-        await File(p.join(outDir.path, entry.key)).writeAsBytes(
-          entry.value,
-          flush: true,
-        );
-      }
-
-      if (!isClosed) {
-        emit(
-          state.copyWith(
-            savedDebugRoisPath: outDir.path,
-            clearFailure: true,
-          ),
-        );
-      }
-    } catch (error) {
-      if (!isClosed) {
-        emit(
-          state.copyWith(
-            failure: ScannerFailure(
-              kind: ScannerFailureKind.unknown,
-              message: 'Failed to save debug ROIs: $error',
-              cause: error,
-            ),
-          ),
-        );
-      }
+    for (final entry in artifacts.roiPngs.entries) {
+      await File(p.join(outDir.path, entry.key)).writeAsBytes(
+        entry.value,
+        flush: true,
+      );
     }
+
+    return outDir.path;
   }
 
   /// Evaluates a single frame if not already processing or locked, enforcing
-  /// ~3-4 FPS throttling without queuing frames.
+  /// throttling without queuing frames.
   Future<void> processCameraFrame(RawFrameInput Function() frameBuilder) async {
     if (_isInferenceActive || state.isLocked || !state.isCameraReady) {
       return;
@@ -176,15 +157,25 @@ class ScannerCubit extends Cubit<ScannerState> {
     emit(state.copyWith(isProcessingFrame: true));
 
     try {
-      final frameInput = frameBuilder();
+      final captureSnapshot = _captureDebugSnapshotNextFrame;
+      final builtInput = frameBuilder();
+      final frameInput = captureSnapshot
+          ? builtInput.copyWith(captureDebugSnapshot: true)
+          : builtInput;
+
       final outcome = await _pipeline.processFrame(frameInput);
 
       if (isClosed) {
         return;
       }
 
-      if (outcome.debugArtifacts != null) {
-        _latestDebugArtifacts = outcome.debugArtifacts;
+      String? savedPath;
+      if (captureSnapshot && outcome.debugArtifacts != null) {
+        _captureDebugSnapshotNextFrame = false;
+        savedPath = await _writeDebugArtifacts(outcome.debugArtifacts!);
+        if (isClosed) {
+          return;
+        }
       }
 
       if (outcome.extractionResult == null) {
@@ -194,7 +185,7 @@ class ScannerCubit extends Cubit<ScannerState> {
             debugMetrics: outcome.debugMetrics,
             nonBlockingHint: outcome.nonBlockingHint,
             clearNonBlockingHint: outcome.nonBlockingHint == null,
-            hasDebugSnapshots: _latestDebugArtifacts != null,
+            savedDebugRoisPath: savedPath,
             clearFailure: true,
           ),
         );
@@ -208,9 +199,14 @@ class ScannerCubit extends Cubit<ScannerState> {
         rejectedByBlurGate: outcome.debugMetrics.rejectedByBlurGate,
         rejectedByGlareGate: outcome.debugMetrics.rejectedByGlareGate,
         activeBottomPass: outcome.debugMetrics.activeBottomPass,
+        parsedName: outcome.debugMetrics.parsedName,
+        parsedNumber: outcome.debugMetrics.parsedNumber,
         roiOcrTexts: outcome.debugMetrics.roiOcrTexts,
         detectedBarcodes: outcome.debugMetrics.detectedBarcodes,
         fieldVotes: decision.fieldVotes,
+        prepMs: outcome.debugMetrics.prepMs,
+        ocrMs: outcome.debugMetrics.ocrMs,
+        ocrPasses: outcome.debugMetrics.ocrPasses,
         latencyMs: outcome.debugMetrics.latencyMs,
         statusNote: outcome.debugMetrics.statusNote,
       );
@@ -242,8 +238,8 @@ class ScannerCubit extends Cubit<ScannerState> {
               croppedCardJpegPath: jpegPath,
             ),
             consensusReason: decision.reason,
+            savedDebugRoisPath: savedPath,
             clearNonBlockingHint: true,
-            hasDebugSnapshots: _latestDebugArtifacts != null,
             clearFailure: true,
           ),
         );
@@ -253,8 +249,8 @@ class ScannerCubit extends Cubit<ScannerState> {
             isProcessingFrame: false,
             debugMetrics: metricsWithVotes,
             consensusReason: decision.reason,
+            savedDebugRoisPath: savedPath,
             clearNonBlockingHint: true,
-            hasDebugSnapshots: _latestDebugArtifacts != null,
             clearFailure: true,
           ),
         );
