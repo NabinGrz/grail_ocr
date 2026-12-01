@@ -204,6 +204,8 @@ class ScannerCubit extends Cubit<ScannerState> {
         croppedCard: source.croppedCard,
         mode: source.mode,
         topStrip: source.topStrip,
+        bottomLeftCorner: source.bottomLeftCorner,
+        bottomRightCorner: source.bottomRightCorner,
         roiTriPass: source.roiTriPass,
       );
       final tempDir = await _tempDirectoryProvider();

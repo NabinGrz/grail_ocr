@@ -14,12 +14,16 @@ class CaptureDebugSource {
     required this.mode,
     required this.croppedCard,
     this.topStrip,
+    this.bottomLeftCorner,
+    this.bottomRightCorner,
     this.roiTriPass,
   });
 
   final ScanMode mode;
   final CroppedCardSnapshot croppedCard;
   final VisionImagePayload? topStrip;
+  final CornerTriPassPayload? bottomLeftCorner;
+  final CornerTriPassPayload? bottomRightCorner;
   final TriPassPayload? roiTriPass;
 }
 
@@ -73,17 +77,21 @@ class CardScanPipeline {
     required Stopwatch totalWatch,
   }) async {
     final topPayload = preprocessed.topStrip!;
-    final bottomTriPass = preprocessed.bottomStripTriPass!;
+    final blCorner = preprocessed.bottomLeftCorner!;
+    final brCorner = preprocessed.bottomRightCorner!;
+    final wideTriPass = preprocessed.bottomStripTriPass;
+
     final ocrWatch = Stopwatch()..start();
     var ocrPasses = 2;
 
+    // Step 1: Run topStrip + bottomLeft Pass 1 concurrently.
     final initialResults = await Future.wait([
       _visionEngine.recognizeText(topPayload),
-      _visionEngine.recognizeText(bottomTriPass.rawGray),
+      _visionEngine.recognizeText(blCorner.pass1),
     ]);
 
     final topBlocks = initialResults[0];
-    final pass1Blocks = initialResults[1];
+    final blPass1Blocks = initialResults[1];
     final topData = TopStripParser.parse(topBlocks);
 
     final roiTexts = <String, String>{
@@ -93,53 +101,95 @@ class CardScanPipeline {
       ...topBlocks.map((b) => b.text),
     ];
 
-    final pass1Text = pass1Blocks.map((b) => b.text).join(' ').trim();
-    roiTexts['bottomStrip(raw)'] = pass1Text;
-    for (final b in pass1Blocks) {
-      rawLines.add(b.text);
-    }
+    CollectorNumberMatch? numberMatch;
+    String? numberSource;
+    String? setCode;
+    String? setCodeSource;
+    String? regMark;
+    String? regMarkSource;
+    var activePass = blCorner.pass1Label;
 
-    var numberMatch = CollectorNumberParser.parse(pass1Text);
-    var numberSource = numberMatch != null ? 'ocr_raw' : null;
-    var activePass = 'raw';
+    void absorbBottomPass({
+      required String roiKey,
+      required String passLabel,
+      required List<OcrTextBlock> blocks,
+    }) {
+      final joined = blocks.map((b) => b.text).join(' ').trim();
+      roiTexts[roiKey] = joined;
+      for (final b in blocks) {
+        rawLines.add(b.text);
+      }
 
-    final pass1Meta = CollectorNumberParser.parseBottomMetadata(pass1Text);
-    var setCode = numberMatch?.setCodeHint ?? pass1Meta.setCode;
-    var setCodeSource = setCode != null ? 'ocr_raw' : null;
-    var regMark = pass1Meta.regulationMark;
-    var regMarkSource = regMark != null ? 'ocr_raw' : null;
+      final sourceTag = 'ocr_$passLabel';
+      final candidateNumber = CollectorNumberParser.parse(joined);
+      final meta = CollectorNumberParser.parseBottomMetadata(joined);
 
-    if (numberMatch == null) {
-      final remainingPasses = _orderedFallbackPasses(bottomTriPass);
-      for (final (passName, sourceTag, payload) in remainingPasses) {
-        activePass = passName;
-        ocrPasses += 1;
-        final blocks = await _visionEngine.recognizeText(payload);
-        final joined = blocks.map((b) => b.text).join(' ').trim();
-        roiTexts['bottomStrip($passName)'] = joined;
-        for (final b in blocks) {
-          rawLines.add(b.text);
-        }
-
-        final meta = CollectorNumberParser.parseBottomMetadata(joined);
-        final candidateNumber = CollectorNumberParser.parse(joined);
-        if (candidateNumber != null) {
-          numberMatch = candidateNumber;
-          numberSource = sourceTag;
-          if (candidateNumber.setCodeHint != null) {
-            setCode = candidateNumber.setCodeHint;
-            setCodeSource = sourceTag;
-          }
-        }
-        if (setCode == null && meta.setCode != null) {
-          setCode = meta.setCode;
+      if (numberMatch == null && candidateNumber != null) {
+        numberMatch = candidateNumber;
+        numberSource = sourceTag;
+        if (candidateNumber.setCodeHint != null) {
+          setCode = candidateNumber.setCodeHint;
           setCodeSource = sourceTag;
         }
-        if (regMark == null && meta.regulationMark != null) {
-          regMark = meta.regulationMark;
+        if (candidateNumber.regulationMarkHint != null) {
+          regMark = candidateNumber.regulationMarkHint;
           regMarkSource = sourceTag;
         }
+      }
+      if (setCode == null && meta.setCode != null) {
+        setCode = meta.setCode;
+        setCodeSource = sourceTag;
+      }
+      if (regMark == null && meta.regulationMark != null) {
+        regMark = meta.regulationMark;
+        regMarkSource = sourceTag;
+      }
+    }
 
+    absorbBottomPass(
+      roiKey: 'bottomLeft(${blCorner.pass1Label})',
+      passLabel: blCorner.pass1Label,
+      blocks: blPass1Blocks,
+    );
+
+    if (numberMatch == null) {
+      final cornerQueue = <(String roiKey, String label, VisionImagePayload img)>[
+        ('bottomLeft(${blCorner.pass2Label})', blCorner.pass2Label, blCorner.pass2),
+        ('bottomRight(${brCorner.pass1Label})', brCorner.pass1Label, brCorner.pass1),
+        ('bottomLeft(${blCorner.pass3Label})', blCorner.pass3Label, blCorner.pass3),
+        ('bottomRight(${brCorner.pass2Label})', brCorner.pass2Label, brCorner.pass2),
+        ('bottomRight(${brCorner.pass3Label})', brCorner.pass3Label, brCorner.pass3),
+      ];
+
+      for (final (roiKey, label, img) in cornerQueue) {
+        activePass = roiKey;
+        ocrPasses += 1;
+        final blocks = await _visionEngine.recognizeText(img);
+        absorbBottomPass(roiKey: roiKey, passLabel: label, blocks: blocks);
+        if (numberMatch != null) {
+          break;
+        }
+      }
+    }
+
+    // Last-resort wide bottomStrip fallback only if both corners missed.
+    if (numberMatch == null && wideTriPass != null) {
+      final fallbackWide = <(String roiKey, String label, VisionImagePayload img)>[
+        ('bottomStrip(raw)', 'raw', wideTriPass.rawGray),
+        if (wideTriPass.meanLuminance < kDarkRoiMeanLuminanceThreshold) ...[
+          ('bottomStrip(inverted)', 'inverted', wideTriPass.inverted),
+          ('bottomStrip(clahe)', 'clahe', wideTriPass.clahe),
+        ] else ...[
+          ('bottomStrip(clahe)', 'clahe', wideTriPass.clahe),
+          ('bottomStrip(inverted)', 'inverted', wideTriPass.inverted),
+        ],
+      ];
+
+      for (final (roiKey, label, img) in fallbackWide) {
+        activePass = roiKey;
+        ocrPasses += 1;
+        final blocks = await _visionEngine.recognizeText(img);
+        absorbBottomPass(roiKey: roiKey, passLabel: label, blocks: blocks);
         if (numberMatch != null) {
           break;
         }
@@ -179,6 +229,7 @@ class CardScanPipeline {
       glareRatio: preprocessed.glareRatio,
       isBlurry: preprocessed.isBlurry,
       hasGlare: preprocessed.hasGlare,
+      cardAutoCropped: preprocessed.cardAutoCropped,
       prepMs: prepMs,
       ocrMs: ocrMs,
       totalMs: totalMs,
@@ -211,13 +262,16 @@ class CardScanPipeline {
         mode: ScanMode.raw,
         croppedCard: preprocessed.croppedCard,
         topStrip: topPayload,
-        roiTriPass: bottomTriPass,
+        bottomLeftCorner: blCorner,
+        bottomRightCorner: brCorner,
+        roiTriPass: wideTriPass,
       ),
       debugMetrics: ScannerDebugMetrics(
         sharpnessScore: preprocessed.sharpnessScore,
         glareRatio: preprocessed.glareRatio,
         isBlurry: preprocessed.isBlurry,
         hasGlare: preprocessed.hasGlare,
+        cardAutoCropped: preprocessed.cardAutoCropped,
         activeBottomPass: activePass,
         parsedName: topData.cardName,
         parsedNumber: numberMatch?.formatted,
@@ -265,7 +319,8 @@ class CardScanPipeline {
     var activePass = 'raw';
 
     if (!_isGradedComplete(bestSlabData)) {
-      final remainingPasses = <(String name, String source, VisionImagePayload payload)>[
+      final remainingPasses =
+          <(String name, String source, VisionImagePayload payload)>[
         ('clahe', 'ocr_clahe', triPass.clahe),
         if (triPass.meanLuminance < kDarkRoiMeanLuminanceThreshold)
           ('inverted', 'ocr_inverted', triPass.inverted),
@@ -350,6 +405,7 @@ class CardScanPipeline {
       glareRatio: preprocessed.glareRatio,
       isBlurry: preprocessed.isBlurry,
       hasGlare: preprocessed.hasGlare,
+      cardAutoCropped: preprocessed.cardAutoCropped,
       prepMs: prepMs,
       ocrMs: ocrMs,
       totalMs: totalMs,
@@ -378,6 +434,7 @@ class CardScanPipeline {
         glareRatio: preprocessed.glareRatio,
         isBlurry: preprocessed.isBlurry,
         hasGlare: preprocessed.hasGlare,
+        cardAutoCropped: preprocessed.cardAutoCropped,
         activeBottomPass: activePass,
         parsedName: bestSlabData.cardName,
         parsedNumber: bestSlabData.collectorNumber?.formatted,
@@ -391,21 +448,6 @@ class CardScanPipeline {
             'Grader=${bestSlabData.grader ?? "?"} Grade=${bestSlabData.grade ?? "?"} Cert=${bestSlabData.certNumber ?? "?"}',
       ),
     );
-  }
-
-  static List<(String, String, VisionImagePayload)> _orderedFallbackPasses(
-    TriPassPayload triPass,
-  ) {
-    if (triPass.meanLuminance < kDarkRoiMeanLuminanceThreshold) {
-      return [
-        ('inverted', 'ocr_inverted', triPass.inverted),
-        ('clahe', 'ocr_clahe', triPass.clahe),
-      ];
-    }
-    return [
-      ('clahe', 'ocr_clahe', triPass.clahe),
-      ('inverted', 'ocr_inverted', triPass.inverted),
-    ];
   }
 
   static bool _isGradedComplete(SlabLabelData data) =>

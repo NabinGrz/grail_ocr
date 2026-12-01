@@ -14,12 +14,18 @@ const double kDefaultSharpnessThreshold = 40.0;
 const double kDefaultGlareThreshold = 0.30;
 const double kGlarePixelLuminanceThreshold = 252.0;
 const double kDarkRoiMeanLuminanceThreshold = 90.0;
+const double kDarkCornerLuminanceThreshold = 115.0;
 const double kCardCropPaddingNormalized = 0.04;
+const double kCardSearchPaddingNormalized = 0.10;
 const int kCroppedCardMaxEdgePx = 1024;
 const int kCroppedCardJpegQuality = 88;
 const int kRoiMinHeightPx = 200;
 const int kRoiUpscaleTargetHeightPx = 220;
 const int kRoiMaxWidthPx = 1400;
+const int kCornerTargetHeightPx = 300;
+const int kCornerBorderPadPx = 16;
+const int kAutoCropWorkWidthPx = 480;
+const double kAutoCropMinAreaFraction = 0.35;
 
 class NormalizedRect {
   const NormalizedRect({
@@ -47,6 +53,28 @@ class TriPassPayload {
   final VisionImagePayload clahe;
   final VisionImagePayload inverted;
   final double meanLuminance;
+}
+
+class CornerTriPassPayload {
+  const CornerTriPassPayload({
+    required this.pass1,
+    required this.pass2,
+    required this.pass3,
+    required this.pass1Label,
+    required this.pass2Label,
+    required this.pass3Label,
+    required this.meanLuminance,
+    required this.isDark,
+  });
+
+  final VisionImagePayload pass1;
+  final VisionImagePayload pass2;
+  final VisionImagePayload pass3;
+  final String pass1Label;
+  final String pass2Label;
+  final String pass3Label;
+  final double meanLuminance;
+  final bool isDark;
 }
 
 class CroppedCardSnapshot {
@@ -94,9 +122,12 @@ class PreprocessedPhotoResult {
     required this.glareRatio,
     required this.isBlurry,
     required this.hasGlare,
+    required this.cardAutoCropped,
     required this.croppedCard,
     this.croppedCardJpegPath,
     this.topStrip,
+    this.bottomLeftCorner,
+    this.bottomRightCorner,
     this.bottomStripTriPass,
     this.slabBarcodePayload,
     this.slabLabelTriPass,
@@ -106,9 +137,12 @@ class PreprocessedPhotoResult {
   final double glareRatio;
   final bool isBlurry;
   final bool hasGlare;
+  final bool cardAutoCropped;
   final CroppedCardSnapshot croppedCard;
   final String? croppedCardJpegPath;
   final VisionImagePayload? topStrip;
+  final CornerTriPassPayload? bottomLeftCorner;
+  final CornerTriPassPayload? bottomRightCorner;
   final TriPassPayload? bottomStripTriPass;
   final VisionImagePayload? slabBarcodePayload;
   final TriPassPayload? slabLabelTriPass;
@@ -140,6 +174,8 @@ class FramePreprocessor {
     required CroppedCardSnapshot croppedCard,
     required ScanMode mode,
     VisionImagePayload? topStrip,
+    CornerTriPassPayload? bottomLeftCorner,
+    CornerTriPassPayload? bottomRightCorner,
     TriPassPayload? roiTriPass,
   }) async {
     try {
@@ -190,6 +226,12 @@ class FramePreprocessor {
 
         if (mode == ScanMode.raw) {
           encodeGray('top_strip.png', topStrip);
+          encodeGray('bottom_left_pass1.png', bottomLeftCorner?.pass1);
+          encodeGray('bottom_left_pass2.png', bottomLeftCorner?.pass2);
+          encodeGray('bottom_left_pass3.png', bottomLeftCorner?.pass3);
+          encodeGray('bottom_right_pass1.png', bottomRightCorner?.pass1);
+          encodeGray('bottom_right_pass2.png', bottomRightCorner?.pass2);
+          encodeGray('bottom_right_pass3.png', bottomRightCorner?.pass3);
           encodeGray('bottom_strip_raw.png', roiTriPass?.rawGray);
           encodeGray('bottom_strip_clahe.png', roiTriPass?.clahe);
           encodeGray('bottom_strip_inverted.png', roiTriPass?.inverted);
@@ -215,8 +257,7 @@ class FramePreprocessor {
 
   /// Maps the on-screen viewfinder guide rectangle (rendered inside a
   /// `FittedBox(fit: BoxFit.cover)` viewport) into padded pixel coordinates in
-  /// the upright decoded photo, adding `+4%` normalized padding on each side
-  /// clamped to `[0.0, 1.0]`.
+  /// the upright decoded photo, clamped to `[0.0, 1.0]`.
   static cv.Rect computePreviewToFrameCropRect({
     required int frameWidth,
     required int frameHeight,
@@ -264,9 +305,9 @@ class FramePreprocessor {
     return cv.Rect(x, y, right - x, bottom - y);
   }
 
-  /// Smart resolution normalization target size for `bottomStrip` and
-  /// `slabLabel` ROIs: upscales height `< 200px` to `~220px`, downscales width
-  /// `> 1400px` to `1400px`, and leaves intermediate sizes untouched.
+  /// Smart resolution normalization target size for wide strips: upscales
+  /// height `< 200px` to `~220px`, downscales width `> 1400px` to `1400px`,
+  /// and leaves intermediate sizes untouched.
   static (int width, int height)? computeSmartRoiTargetSize({
     required int width,
     required int height,
@@ -308,9 +349,6 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
   cv.Mat? lap;
 
   try {
-    // OpenCV 4 `cv.imdecode(..., IMREAD_COLOR)` honors EXIF orientation.
-    // Fallback rotation only if an edge-case device omitted EXIF and the
-    // aspect polarity disagrees with the preview viewport.
     final previewIsPortrait = input.previewAspectRatio < 1.0;
     final decodedIsLandscape = decoded.cols > decoded.rows;
     final needsOrientationFallback =
@@ -323,13 +361,13 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
         ? (fallbackRotated = _rotateToUpright(decoded, input.sensorOrientation))
         : decoded;
 
-    final guideRect = FramePreprocessor.computePreviewToFrameCropRect(
-      frameWidth: upright.cols,
-      frameHeight: upright.rows,
+    final (detectedCard, cardAutoCropped) = _detectCardBoundaryOrFallback(
+      upright: upright,
       previewAspectRatio: input.previewAspectRatio,
       guide: input.normalizedGuide,
+      mode: input.mode,
     );
-    cardMat = upright.region(guideRect);
+    cardMat = detectedCard;
 
     grayCard = cv.cvtColor(cardMat, cv.COLOR_BGR2GRAY);
     lap = cv.laplacian(grayCard, cv.MatType.CV_64F);
@@ -364,6 +402,7 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
             glareRatio: glareRatio,
             isBlurry: isBlurry,
             hasGlare: hasGlare,
+            cardAutoCropped: cardAutoCropped,
             croppedCard: croppedCard,
             croppedCardJpegPath: croppedCardJpegPath,
             slabBarcodePayload: slabBarcodePayload,
@@ -379,9 +418,14 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
       }
     }
 
-    // Raw mode widened & unified ROIs
+    // Raw mode: topStrip + dedicated high-zoom corners + last-resort wide bottomStrip
     final topRect = _percentRect(grayCard, 0.02, 0.00, 0.98, 0.20);
+    final blRect = _percentRect(grayCard, 0.02, 0.87, 0.50, 0.98);
+    final brRect = _percentRect(grayCard, 0.50, 0.87, 0.98, 0.98);
+
     final topCrop = grayCard.region(topRect);
+    final blCrop = grayCard.region(blRect);
+    final brCrop = grayCard.region(brRect);
     final bottomCrop = grayCard.region(activeRoiRect);
 
     cv.Mat? topResized;
@@ -397,6 +441,9 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
           : topCrop;
       final topPayload = _matToPayload(topTargetMat);
 
+      final bottomLeftCorner = _buildCornerTriPassPayload(blCrop);
+      final bottomRightCorner = _buildCornerTriPassPayload(brCrop);
+
       final normalizedBottom = _normalizeRoiMat(bottomCrop);
       try {
         final bottomTriPass = _buildTriPassFromNormalizedGray(normalizedBottom);
@@ -405,9 +452,12 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
           glareRatio: glareRatio,
           isBlurry: isBlurry,
           hasGlare: hasGlare,
+          cardAutoCropped: cardAutoCropped,
           croppedCard: croppedCard,
           croppedCardJpegPath: croppedCardJpegPath,
           topStrip: topPayload,
+          bottomLeftCorner: bottomLeftCorner,
+          bottomRightCorner: bottomRightCorner,
           bottomStripTriPass: bottomTriPass,
         );
       } finally {
@@ -417,8 +467,10 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
       }
     } finally {
       topResized?.dispose();
-      topCrop.dispose();
       bottomCrop.dispose();
+      brCrop.dispose();
+      blCrop.dispose();
+      topCrop.dispose();
     }
   } finally {
     lap?.dispose();
@@ -428,6 +480,357 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
       fallbackRotated.dispose();
     }
     decoded.dispose();
+  }
+}
+
+(cv.Mat, bool) _detectCardBoundaryOrFallback({
+  required cv.Mat upright,
+  required double previewAspectRatio,
+  required NormalizedRect guide,
+  required ScanMode mode,
+}) {
+  final searchRect = FramePreprocessor.computePreviewToFrameCropRect(
+    frameWidth: upright.cols,
+    frameHeight: upright.rows,
+    previewAspectRatio: previewAspectRatio,
+    guide: guide,
+    paddingNormalized: kCardSearchPaddingNormalized,
+  );
+  final fallbackRect = FramePreprocessor.computePreviewToFrameCropRect(
+    frameWidth: upright.cols,
+    frameHeight: upright.rows,
+    previewAspectRatio: previewAspectRatio,
+    guide: guide,
+    paddingNormalized: kCardCropPaddingNormalized,
+  );
+
+  final searchMat = upright.region(searchRect);
+  cv.Mat? small;
+  cv.Mat? gray;
+  cv.Mat? blurred;
+  cv.Mat? edges;
+  cv.Mat? closeKernel;
+  cv.Mat? closed;
+  cv.Contours? contours;
+  cv.VecVec4i? hierarchy;
+
+  try {
+    final workW = math.min(kAutoCropWorkWidthPx, searchMat.cols);
+    final scale = workW / searchMat.cols;
+    final workH = math.max(16, (searchMat.rows * scale).round());
+
+    small = workW < searchMat.cols
+        ? cv.resize(searchMat, (workW, workH), interpolation: cv.INTER_AREA)
+        : searchMat.clone();
+    gray = cv.cvtColor(small, cv.COLOR_BGR2GRAY);
+    blurred = cv.gaussianBlur(gray, (5, 5), 0);
+    edges = cv.canny(blurred, 50, 150);
+    closeKernel = cv.getStructuringElement(cv.MORPH_RECT, (5, 5));
+    closed = cv.morphologyEx(edges, cv.MORPH_CLOSE, closeKernel);
+
+    final (foundContours, foundHierarchy) = cv.findContours(
+      closed,
+      cv.RETR_EXTERNAL,
+      cv.CHAIN_APPROX_SIMPLE,
+    );
+    contours = foundContours;
+    hierarchy = foundHierarchy;
+
+    final searchArea = workW * workH;
+    final minArea = searchArea * kAutoCropMinAreaFraction;
+    final minAspect = mode == ScanMode.graded ? 0.50 : 0.58;
+    final maxAspect = mode == ScanMode.graded ? 0.72 : 0.82;
+
+    double bestArea = 0;
+    List<cv.Point2f>? bestOrderedQuad;
+    int bestOutW = 0;
+    int bestOutH = 0;
+
+    for (var i = 0; i < contours.length; i++) {
+      final contour = contours[i];
+      final area = cv.contourArea(contour);
+      if (area < minArea || area <= bestArea) {
+        continue;
+      }
+
+      final peri = cv.arcLength(contour, true);
+      final approx = cv.approxPolyDP(contour, 0.02 * peri, true);
+      List<cv.Point2f>? rawPts;
+
+      try {
+        if (approx.length == 4) {
+          rawPts = [
+            for (final pt in approx) cv.Point2f(pt.x / scale, pt.y / scale),
+          ];
+        } else if (approx.length >= 4) {
+          final minRect = cv.minAreaRect(contour);
+          final rectArea = minRect.size.width * minRect.size.height;
+          if (rectArea > 0 && area / rectArea >= 0.72) {
+            final boxPts = minRect.points;
+            try {
+              rawPts = [
+                for (final pt in boxPts) cv.Point2f(pt.x / scale, pt.y / scale),
+              ];
+            } finally {
+              boxPts.dispose();
+            }
+          }
+          minRect.dispose();
+        }
+      } finally {
+        approx.dispose();
+      }
+
+      if (rawPts == null || rawPts.length != 4) {
+        continue;
+      }
+
+      final ordered = _orderQuadCorners(rawPts);
+      if (ordered == null) {
+        continue;
+      }
+
+      final (tl, tr, br, bl) = ordered;
+      final topW = _dist2f(tl, tr);
+      final bottomW = _dist2f(bl, br);
+      final leftH = _dist2f(tl, bl);
+      final rightH = _dist2f(tr, br);
+      final detectedW = math.max(topW, bottomW);
+      final detectedH = math.max(leftH, rightH);
+
+      if (detectedW < 80 || detectedH < 100) {
+        continue;
+      }
+
+      final aspect = detectedW / detectedH;
+      if (aspect < minAspect || aspect > maxAspect) {
+        continue;
+      }
+
+      bestArea = area;
+      bestOrderedQuad = [tl, tr, br, bl];
+      bestOutW = detectedW.round().clamp(32, searchMat.cols);
+      bestOutH = detectedH.round().clamp(32, searchMat.rows);
+    }
+
+    if (bestOrderedQuad != null) {
+      final srcVec = cv.VecPoint2f.fromList(bestOrderedQuad);
+      final dstVec = cv.VecPoint2f.fromList([
+        cv.Point2f(0, 0),
+        cv.Point2f((bestOutW - 1).toDouble(), 0),
+        cv.Point2f((bestOutW - 1).toDouble(), (bestOutH - 1).toDouble()),
+        cv.Point2f(0, (bestOutH - 1).toDouble()),
+      ]);
+      cv.Mat? transform;
+      try {
+        transform = cv.getPerspectiveTransform2f(srcVec, dstVec);
+        final warped = cv.warpPerspective(
+          searchMat,
+          transform,
+          (bestOutW, bestOutH),
+          flags: cv.INTER_LINEAR,
+          borderMode: cv.BORDER_REPLICATE,
+        );
+        return (warped, true);
+      } finally {
+        transform?.dispose();
+        dstVec.dispose();
+        srcVec.dispose();
+      }
+    }
+
+    return (upright.region(fallbackRect), false);
+  } finally {
+    hierarchy?.dispose();
+    contours?.dispose();
+    closed?.dispose();
+    closeKernel?.dispose();
+    edges?.dispose();
+    blurred?.dispose();
+    gray?.dispose();
+    small?.dispose();
+    searchMat.dispose();
+  }
+}
+
+(cv.Point2f, cv.Point2f, cv.Point2f, cv.Point2f)? _orderQuadCorners(
+  List<cv.Point2f> pts,
+) {
+  if (pts.length != 4) {
+    return null;
+  }
+  var tl = pts[0];
+  var tr = pts[0];
+  var br = pts[0];
+  var bl = pts[0];
+  var minSum = pts[0].x + pts[0].y;
+  var maxSum = minSum;
+  var maxDiff = pts[0].x - pts[0].y;
+  var minDiff = maxDiff;
+
+  for (var i = 1; i < 4; i++) {
+    final pt = pts[i];
+    final sum = pt.x + pt.y;
+    final diff = pt.x - pt.y;
+    if (sum < minSum) {
+      minSum = sum;
+      tl = pt;
+    }
+    if (sum > maxSum) {
+      maxSum = sum;
+      br = pt;
+    }
+    if (diff > maxDiff) {
+      maxDiff = diff;
+      tr = pt;
+    }
+    if (diff < minDiff) {
+      minDiff = diff;
+      bl = pt;
+    }
+  }
+
+  final corners = [tl, tr, br, bl];
+  for (var i = 0; i < 4; i++) {
+    for (var j = i + 1; j < 4; j++) {
+      if (_dist2f(corners[i], corners[j]) < 4.0) {
+        return null;
+      }
+    }
+  }
+  return (tl, tr, br, bl);
+}
+
+double _dist2f(cv.Point2f a, cv.Point2f b) {
+  final dx = a.x - b.x;
+  final dy = a.y - b.y;
+  return math.sqrt(dx * dx + dy * dy);
+}
+
+CornerTriPassPayload _buildCornerTriPassPayload(cv.Mat cornerCrop) {
+  final meanLuminance = cv.mean(cornerCrop).val1;
+  final edgeLuminance = _computeEdgeMeanLuminance(cornerCrop, meanLuminance);
+  final targetW = math.max(
+    32,
+    math.min(
+      kRoiMaxWidthPx,
+      (cornerCrop.cols * kCornerTargetHeightPx / math.max(1, cornerCrop.rows))
+          .round(),
+    ),
+  );
+
+  cv.Mat? scaled;
+  cv.Mat? padded;
+  cv.Mat? inverted;
+  cv.Mat? blurred;
+  cv.Mat? erodeKernel;
+  cv.Mat? eroded;
+  cv.CLAHE? clahe;
+  cv.Mat? claheHollow;
+  cv.Mat? claheRaw;
+  cv.Mat? rawBlurred;
+  cv.Mat? unsharpRaw;
+
+  try {
+    scaled = cv.resize(cornerCrop, (
+      targetW,
+      kCornerTargetHeightPx,
+    ), interpolation: cv.INTER_LINEAR);
+    padded = cv.copyMakeBorder(
+      scaled,
+      kCornerBorderPadPx,
+      kCornerBorderPadPx,
+      kCornerBorderPadPx,
+      kCornerBorderPadPx,
+      cv.BORDER_CONSTANT,
+      value: cv.Scalar(edgeLuminance, edgeLuminance, edgeLuminance, 0),
+    );
+
+    clahe = cv.CLAHE.create(2.0, (8, 8));
+    claheRaw = clahe.apply(padded);
+    rawBlurred = cv.gaussianBlur(claheRaw, (0, 0), 1.2);
+    unsharpRaw = cv.addWeighted(claheRaw, 1.5, rawBlurred, -0.5, 0.0);
+    final claheRawPayload = _matToPayload(unsharpRaw);
+
+    inverted = cv.bitwiseNOT(padded);
+    final invertedPayload = _matToPayload(inverted);
+
+    final isDark = meanLuminance < kDarkCornerLuminanceThreshold;
+    if (isDark) {
+      // Hollow-font thickener for dark foils (e.g. TG29/TG30):
+      // invert -> 3x3 blur -> 2x2 erode (dark-on-white thickens strokes) -> CLAHE
+      blurred = cv.gaussianBlur(inverted, (3, 3), 0);
+      erodeKernel = cv.getStructuringElement(cv.MORPH_RECT, (2, 2));
+      eroded = cv.erode(blurred, erodeKernel, iterations: 1);
+      claheHollow = clahe.apply(eroded);
+      final hollowPayload = _matToPayload(claheHollow);
+
+      return CornerTriPassPayload(
+        pass1: invertedPayload,
+        pass2: hollowPayload,
+        pass3: claheRawPayload,
+        pass1Label: 'inverted',
+        pass2Label: 'hollow_erode',
+        pass3Label: 'clahe_raw',
+        meanLuminance: meanLuminance,
+        isDark: true,
+      );
+    }
+
+    final rawPayload = _matToPayload(padded);
+    return CornerTriPassPayload(
+      pass1: rawPayload,
+      pass2: claheRawPayload,
+      pass3: invertedPayload,
+      pass1Label: 'raw',
+      pass2Label: 'clahe',
+      pass3Label: 'inverted',
+      meanLuminance: meanLuminance,
+      isDark: false,
+    );
+  } finally {
+    unsharpRaw?.dispose();
+    rawBlurred?.dispose();
+    claheRaw?.dispose();
+    claheHollow?.dispose();
+    clahe?.dispose();
+    eroded?.dispose();
+    erodeKernel?.dispose();
+    blurred?.dispose();
+    inverted?.dispose();
+    padded?.dispose();
+    scaled?.dispose();
+  }
+}
+
+double _computeEdgeMeanLuminance(cv.Mat grayCrop, double fallbackMean) {
+  if (grayCrop.rows < 4 || grayCrop.cols < 4) {
+    return fallbackMean;
+  }
+  final edgeBand = math.min(2, math.min(grayCrop.rows, grayCrop.cols) ~/ 2);
+  cv.Mat? top;
+  cv.Mat? bottom;
+  cv.Mat? left;
+  cv.Mat? right;
+  try {
+    top = grayCrop.region(cv.Rect(0, 0, grayCrop.cols, edgeBand));
+    bottom = grayCrop.region(
+      cv.Rect(0, grayCrop.rows - edgeBand, grayCrop.cols, edgeBand),
+    );
+    left = grayCrop.region(cv.Rect(0, 0, edgeBand, grayCrop.rows));
+    right = grayCrop.region(
+      cv.Rect(grayCrop.cols - edgeBand, 0, edgeBand, grayCrop.rows),
+    );
+    return (cv.mean(top).val1 +
+            cv.mean(bottom).val1 +
+            cv.mean(left).val1 +
+            cv.mean(right).val1) /
+        4.0;
+  } finally {
+    right?.dispose();
+    left?.dispose();
+    bottom?.dispose();
+    top?.dispose();
   }
 }
 

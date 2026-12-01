@@ -86,7 +86,8 @@ class DebugMetricsOverlay extends StatelessWidget {
             ),
             Text(
               'Timing: prep ${metrics.prepMs}ms | ocr ${metrics.ocrMs}ms '
-              '(${metrics.ocrPasses}p) | total ${metrics.totalMs}ms'
+              '(${metrics.ocrPasses}p) | total ${metrics.totalMs}ms | '
+              'autoCrop=${metrics.cardAutoCropped ? "YES" : "NO"}'
               '${metrics.activeBottomPass != null ? " | pass: ${metrics.activeBottomPass}" : ""}',
             ),
             Text(

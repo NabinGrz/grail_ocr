@@ -27,8 +27,28 @@ class CollectorNumberParser {
     'G': '6',
   };
 
+  static const String _tgVariants = r'TG|T6|1G|7G';
+  static const String _ggVariants = r'GG|6G|G6';
+  static const String _otherSubsetPrefixes = r'SV|RC|SH';
+  static const String _allSubsetPrefixes =
+      '$_tgVariants|$_ggVariants|$_otherSubsetPrefixes';
+
+  static final RegExp _trailingRarityPattern = RegExp(r'[★☆✦✧*+•●◆■▲▼※]+');
+
+  static final RegExp _fusedSubsetRegPattern = RegExp(
+    '(?:^|\\s)([D-J])(?=(?:$_allSubsetPrefixes)\\s*[0-9ODQIL|SBZG]{1,3}\\s*/)',
+    caseSensitive: false,
+  );
+
+  // Leading [E,F,H,J] before 1..4 digits/digits (letters never used as digits)
+  // OR leading [D-J] before a 3-digit numeric collector number (excluding subset prefixes like G6/GG/T6).
+  static final RegExp _fusedNumericRegPattern = RegExp(
+    r'(?:^|\s)(?:([EFHJ])(?=[0-9ODQIL|SBZG]{1,4}\s*/\s*[0-9ODQIL|SBZG]{1,4})|([D-J])(?=(?!G|6)[0-9ODQIL|SBZG]{3}\s*/\s*[0-9ODQIL|SBZG]{2,4}))',
+    caseSensitive: false,
+  );
+
   static final RegExp _galleryFractionPattern = RegExp(
-    r'\b(TG|GG|SV|RC|SH)\s*([0-9ODQIL|SBZG]{1,4})\s*/\s*(TG|GG|SV|RC|SH)?\s*([0-9ODQIL|SBZG]{1,4})\b',
+    '\\b($_allSubsetPrefixes)\\s*([0-9ODQIL|SBZG]{1,4})\\s*/\\s*($_allSubsetPrefixes)?\\s*([0-9ODQIL|SBZG]{1,4})\\b',
     caseSensitive: false,
   );
 
@@ -80,10 +100,67 @@ class CollectorNumberParser {
     return buffer.toString();
   }
 
+  /// Strips trailing rarity symbols (`★`, `*`, `+`) and detaches fused leading
+  /// regulation marks (`F108/195★` -> `F 108/195`, `ETG29/TG30*` -> `E TG29/TG30`).
+  static ({String text, String? fusedRegulationMark}) _preprocessBottomText(
+    String rawText,
+  ) {
+    var working = rawText
+        .replaceAll('\n', ' ')
+        .replaceAll(_trailingRarityPattern, ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+
+    String? fusedReg;
+
+    working = working.replaceAllMapped(_fusedSubsetRegPattern, (m) {
+      final reg = m.group(1)!.toUpperCase();
+      fusedReg ??= reg;
+      final prefixSpace = m.group(0)!.startsWith(' ') ? ' ' : '';
+      return '$prefixSpace$reg ';
+    });
+
+    working = working.replaceAllMapped(_fusedNumericRegPattern, (m) {
+      final reg = (m.group(1) ?? m.group(2))!.toUpperCase();
+      fusedReg ??= reg;
+      final prefixSpace = m.group(0)!.startsWith(' ') ? ' ' : '';
+      return '$prefixSpace$reg ';
+    });
+
+    return (text: working, fusedRegulationMark: fusedReg);
+  }
+
+  static String? _canonicalSubsetPrefix(String rawPrefix, {String? peer}) {
+    final upper = rawPrefix.toUpperCase();
+    final peerUpper = peer?.toUpperCase();
+
+    const tgSet = {'TG', 'T6', '1G', '7G'};
+    const ggSet = {'GG', '6G', 'G6'};
+
+    if (tgSet.contains(upper)) {
+      return 'TG';
+    }
+    if (ggSet.contains(upper)) {
+      return 'GG';
+    }
+    if (const {'SV', 'RC', 'SH'}.contains(upper)) {
+      return upper;
+    }
+    if (peerUpper != null) {
+      if (tgSet.contains(peerUpper)) {
+        return 'TG';
+      }
+      if (ggSet.contains(peerUpper)) {
+        return 'GG';
+      }
+    }
+    return null;
+  }
+
   /// Extracts a strict Pokémon collector pattern from OCR text.
   ///
-  /// Alpha prefixes (`TG`, `GG`, `SV`, `RC`, `SH`, `SWSH`, `SVP`, `SM`, `XY`,
-  /// `BW`) are never mutated; digit-confusion repairs apply only to numeric slots.
+  /// Handles fused regulation marks (`F108/195★`, `ETG29/TG30*`), trailing rarity
+  /// symbols, and subset prefix OCR repairs (`T6/1G/7G -> TG`, `6G/G6 -> GG`).
   static CollectorNumberMatch? parse(
     String rawText, {
     bool allowStandaloneGallery = false,
@@ -92,22 +169,43 @@ class CollectorNumberParser {
       return null;
     }
 
-    final normalizedInput = rawText.replaceAll('\n', ' ').trim();
+    final prepared = _preprocessBottomText(rawText);
+    final normalizedInput = prepared.text;
 
     // 1. Gallery / subset fraction: TG15/TG30, GG36/GG70, SV044/SV122, RC01/RC32
-    final galleryMatch = _galleryFractionPattern.firstMatch(normalizedInput);
-    if (galleryMatch != null) {
-      final prefix = galleryMatch.group(1)!.toUpperCase();
-      final numDigits = fixOcrDigits(galleryMatch.group(2)!);
-      final denPrefix = (galleryMatch.group(3) ?? prefix).toUpperCase();
-      final denDigits = fixOcrDigits(galleryMatch.group(4)!);
+    for (final galleryMatch
+        in _galleryFractionPattern.allMatches(normalizedInput)) {
+      final rawLeftPrefix = galleryMatch.group(1)!.toUpperCase();
+      final rawNum = galleryMatch.group(2)!;
+      final rawRightPrefix = galleryMatch.group(3)?.toUpperCase();
+      final rawDen = galleryMatch.group(4)!;
+
+      final leftPrefix =
+          _canonicalSubsetPrefix(rawLeftPrefix, peer: rawRightPrefix);
+      final rightPrefix = _canonicalSubsetPrefix(
+        rawRightPrefix ?? rawLeftPrefix,
+        peer: leftPrefix ?? rawLeftPrefix,
+      );
+      if (leftPrefix == null || rightPrefix == null) {
+        continue;
+      }
+
+      // Only accept mixed-digit prefix repairs (e.g. T6, 1G, 7G, 6G, G6) when
+      // paired as a matching TG/GG family so random hex/words don't false-match.
+      if (leftPrefix != rightPrefix && rawRightPrefix != null) {
+        continue;
+      }
+
+      final numDigits = fixOcrDigits(rawNum);
+      final denDigits = fixOcrDigits(rawDen);
       final den = int.tryParse(denDigits);
       if (numDigits.isNotEmpty && den != null && den > 0) {
         return CollectorNumberMatch(
           rawText: galleryMatch.group(0)!,
-          formatted: '$prefix$numDigits/$denPrefix$denDigits',
-          numerator: normalizeNumber('$prefix$numDigits'),
+          formatted: '$leftPrefix$numDigits/$rightPrefix$denDigits',
+          numerator: normalizeNumber('$leftPrefix$numDigits'),
           denominator: den,
+          regulationMarkHint: prepared.fusedRegulationMark,
         );
       }
     }
@@ -128,6 +226,7 @@ class CollectorNumberParser {
           formatted: '$numDigits/$denDigits',
           numerator: normalizeNumber(numDigits),
           denominator: den,
+          regulationMarkHint: prepared.fusedRegulationMark,
         );
       }
     }
@@ -142,6 +241,7 @@ class CollectorNumberParser {
           formatted: 'SVP $numDigits',
           numerator: normalizeNumber(numDigits),
           setCodeHint: 'SVP',
+          regulationMarkHint: prepared.fusedRegulationMark,
         );
       }
     }
@@ -156,6 +256,7 @@ class CollectorNumberParser {
           rawText: promoMatch.group(0)!,
           formatted: '$prefix$numDigits',
           numerator: normalizeNumber('$prefix$numDigits'),
+          regulationMarkHint: prepared.fusedRegulationMark,
         );
       }
     }
@@ -184,7 +285,9 @@ class CollectorNumberParser {
   /// Extracts `setCode` (2-4 uppercase alnum, excluding EN/JP) and
   /// `regulationMark` (`D`-`J`) from bottom-strip OCR.
   static BottomMetadataMatch parseBottomMetadata(String rawText) {
-    final upper = rawText.toUpperCase();
+    final prepared = _preprocessBottomText(rawText);
+    final upper = prepared.text.toUpperCase();
+
     final regAndSet = _regAndSetCodePattern.firstMatch(upper);
     if (regAndSet != null) {
       final code = regAndSet.group(2)!;
@@ -200,7 +303,7 @@ class CollectorNumberParser {
     final regMatch = _standaloneRegMarkPattern.firstMatch(upper);
     return BottomMetadataMatch(
       setCode: setMatch?.group(1),
-      regulationMark: regMatch?.group(1),
+      regulationMark: prepared.fusedRegulationMark ?? regMatch?.group(1),
     );
   }
 }

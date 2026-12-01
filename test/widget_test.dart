@@ -177,7 +177,9 @@ void main() {
 
     expect(find.textContaining('Glare: 3.5%'), findsOneWidget);
     expect(
-      find.textContaining('Timing: prep 12ms | ocr 30ms (2p) | total 42ms | pass: clahe'),
+      find.textContaining(
+        'Timing: prep 12ms | ocr 30ms (2p) | total 42ms | autoCrop=NO | pass: clahe',
+      ),
       findsOneWidget,
     );
     expect(

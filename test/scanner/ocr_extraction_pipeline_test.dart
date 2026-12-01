@@ -74,6 +74,67 @@ Uint8List _buildSyntheticJpeg({
   }
 }
 
+Uint8List _buildAsymmetricDarkLeftBrightRightJpeg({
+  int width = 1080,
+  int height = 1920,
+}) {
+  final bytes = Uint8List(width * height);
+  for (var r = 0; r < height; r++) {
+    for (var c = 0; c < width; c++) {
+      // Left half has dark background (~40) so bottomLeft corner mean < 115;
+      // right half has bright VMAX rule box (~220) so wide bottomStrip >= 115.
+      final checker = ((r ~/ 6 + c ~/ 6) % 2 == 0) ? 0 : 25;
+      bytes[r * width + c] = c < width ~/ 2 ? (25 + checker) : (210 + checker);
+    }
+  }
+  final gray = cv.Mat.fromList(height, width, cv.MatType.CV_8UC1, bytes);
+  final bgr = cv.cvtColor(gray, cv.COLOR_GRAY2BGR);
+  try {
+    final (ok, encoded) = cv.imencode('.jpg', bgr);
+    if (!ok) {
+      throw StateError('Failed to encode asymmetric JPEG');
+    }
+    return encoded;
+  } finally {
+    bgr.dispose();
+    gray.dispose();
+  }
+}
+
+Uint8List _buildSyntheticCardInSceneJpeg({
+  int width = 1080,
+  int height = 1920,
+}) {
+  // Uniform dark table (25) with a bright sharp-bordered 2.5:3.5 card centered inside the guide.
+  final bytes = Uint8List(width * height)..fillRange(0, width * height, 25);
+  final cardLeft = (width * 0.22).round();
+  final cardRight = (width * 0.80).round();
+  final cardTop = (height * 0.22).round();
+  final cardBottom = (height * 0.68).round();
+
+  for (var r = cardTop; r < cardBottom; r++) {
+    for (var c = cardLeft; c < cardRight; c++) {
+      final isBorder =
+          r < cardTop + 12 || r >= cardBottom - 12 || c < cardLeft + 12 || c >= cardRight - 12;
+      final texture = ((r ~/ 6 + c ~/ 6) % 2 == 0) ? 180 : 210;
+      bytes[r * width + c] = isBorder ? 240 : texture;
+    }
+  }
+
+  final gray = cv.Mat.fromList(height, width, cv.MatType.CV_8UC1, bytes);
+  final bgr = cv.cvtColor(gray, cv.COLOR_GRAY2BGR);
+  try {
+    final (ok, encoded) = cv.imencode('.jpg', bgr);
+    if (!ok) {
+      throw StateError('Failed to encode card scene JPEG');
+    }
+    return encoded;
+  } finally {
+    bgr.dispose();
+    gray.dispose();
+  }
+}
+
 CapturedPhotoInput _buildCapturedPhotoInput({
   Uint8List? jpegBytes,
   String? photoPath,
@@ -241,6 +302,30 @@ void main() {
       expect(normalizeNumber('000'), '0');
       expect(normalizeNumber('TG05'), 'TG05');
     });
+
+    test('detaches fused regulation marks and trailing rarity symbols', () {
+      final f108 = CollectorNumberParser.parse('F108/195★');
+      final f108Meta = CollectorNumberParser.parseBottomMetadata('F108/195★');
+      expect(f108, isNotNull);
+      expect(f108!.formatted, '108/195');
+      expect(f108.regulationMarkHint, 'F');
+      expect(f108Meta.regulationMark, 'F');
+
+      final etg = CollectorNumberParser.parse('ETG29/TG30*');
+      final etgMeta = CollectorNumberParser.parseBottomMetadata('ETG29/TG30*');
+      expect(etg, isNotNull);
+      expect(etg!.formatted, 'TG29/TG30');
+      expect(etg.regulationMarkHint, 'E');
+      expect(etgMeta.regulationMark, 'E');
+    });
+
+    test('repairs TG and GG subset prefix OCR confusions cleanly', () {
+      expect(CollectorNumberParser.parse('T629/TG3O')?.formatted, 'TG29/TG30');
+      expect(CollectorNumberParser.parse('1G29/T630')?.formatted, 'TG29/TG30');
+      expect(CollectorNumberParser.parse('7G12/TG30')?.formatted, 'TG12/TG30');
+      expect(CollectorNumberParser.parse('6G36/GG70')?.formatted, 'GG36/GG70');
+      expect(CollectorNumberParser.parse('G636/6G70')?.formatted, 'GG36/GG70');
+    });
   });
 
   group('SlabLabelParser', () {
@@ -399,14 +484,50 @@ void main() {
       expect(glared.glareRatio, greaterThan(0.30));
       expect(glared.bottomStripTriPass, isNotNull);
 
-      // On-demand debug PNGs encode cleanly when requested
+      // Dark corner (<115) uses inverted Pass 1 even when bright rule box exists on right half.
+      final asymmetricJpeg = _buildAsymmetricDarkLeftBrightRightJpeg();
+      final asymmetric = await preprocessor.preprocessCapturedPhoto(
+        _buildCapturedPhotoInput(jpegBytes: asymmetricJpeg),
+      );
+      expect(asymmetric.bottomLeftCorner!.isDark, isTrue);
+      expect(asymmetric.bottomLeftCorner!.meanLuminance, lessThan(115.0));
+      expect(asymmetric.bottomLeftCorner!.pass1Label, 'inverted');
+      expect(asymmetric.bottomLeftCorner!.pass2Label, 'hollow_erode');
+      expect(asymmetric.bottomLeftCorner!.pass3Label, 'clahe_raw');
+      expect(asymmetric.bottomRightCorner!.isDark, isFalse);
+      expect(asymmetric.bottomRightCorner!.pass1Label, 'raw');
+
+      // High-zoom corner sizing: ~300px height + 16px border padding on each side = 332px height.
+      expect(asymmetric.bottomLeftCorner!.pass1.height, inInclusiveRange(328, 336));
+      expect(asymmetric.cardAutoCropped, isFalse);
+
+      // Synthetic sharp white-on-black card rectangle triggers OpenCV auto-crop.
+      final cardInTableJpeg = _buildSyntheticCardInSceneJpeg();
+      final autoCropped = await preprocessor.preprocessCapturedPhoto(
+        _buildCapturedPhotoInput(jpegBytes: cardInTableJpeg),
+      );
+      expect(autoCropped.cardAutoCropped, isTrue);
+
+      // On-demand debug PNGs include bottom_left_pass1.png and bottom_left_pass2.png.
       final pngs = await FramePreprocessor.encodeDebugRoiPngs(
         croppedCard: clean.croppedCard,
         mode: ScanMode.raw,
         topStrip: clean.topStrip,
+        bottomLeftCorner: clean.bottomLeftCorner,
+        bottomRightCorner: clean.bottomRightCorner,
         roiTriPass: clean.bottomStripTriPass,
       );
-      expect(pngs.keys, containsAll(['cropped_card.png', 'top_strip.png', 'bottom_strip_raw.png', 'bottom_strip_clahe.png', 'bottom_strip_inverted.png']));
+      expect(
+        pngs.keys,
+        containsAll([
+          'cropped_card.png',
+          'top_strip.png',
+          'bottom_left_pass1.png',
+          'bottom_left_pass2.png',
+          'bottom_left_pass3.png',
+          'bottom_strip_raw.png',
+        ]),
+      );
     });
   });
 
@@ -447,8 +568,9 @@ void main() {
         visionEngine: vision,
       );
 
+      // Bright/matte card (mean >= 115) runs raw Pass 1 first.
       final outcome = await pipeline.processCapturedPhoto(
-        _buildCapturedPhotoInput(),
+        _buildCapturedPhotoInput(darkLuma: 120, lightLuma: 220),
       );
       expect(vision.ocrCallCount, 2);
       expect(outcome.debugMetrics.ocrPasses, 2);
@@ -460,7 +582,7 @@ void main() {
       expect(outcome.extractedData.extracted.collectorNumber.source, 'ocr_raw');
     });
 
-    test('Raw mode runs Pass 2 & Pass 3 when Pass 1 & 2 miss collectorNumber', () async {
+    test('Raw mode runs bottomLeft hollow Pass 2 and bottomRight Pass 1 fallback', () async {
       final vision = _StubVisionEngine((callIdx, _) {
         if (callIdx == 0) {
           return const [
@@ -500,15 +622,18 @@ void main() {
         visionEngine: vision,
       );
 
-      // Dark ROI tries inverted Pass 2 first, then clahe Pass 3 (4 total OCR calls).
+      // Dark bottomLeft: call 0=topStrip, 1=bl(inverted), 2=bl(hollow_erode), 3=br(inverted) -> 4 calls.
       final outcome = await pipeline.processCapturedPhoto(
         _buildCapturedPhotoInput(darkLuma: 20, lightLuma: 100),
       );
       expect(vision.ocrCallCount, 4);
       expect(outcome.debugMetrics.ocrPasses, 4);
-      expect(outcome.debugMetrics.activeBottomPass, 'clahe');
+      expect(outcome.debugMetrics.activeBottomPass, 'bottomRight(inverted)');
       expect(outcome.extractedData.extracted.collectorNumber.value, '215/203');
-      expect(outcome.extractedData.extracted.collectorNumber.source, 'ocr_clahe');
+      expect(
+        outcome.extractedData.extracted.collectorNumber.source,
+        'ocr_inverted',
+      );
       expect(outcome.extractedData.extracted.setCode.value, 'EVS');
     });
 
@@ -672,6 +797,14 @@ void main() {
       final savedDir = Directory(cubit.state.savedDebugRoisPath!);
       expect(await File('${savedDir.path}/cropped_card.png').exists(), isTrue);
       expect(await File('${savedDir.path}/top_strip.png').exists(), isTrue);
+      expect(
+        await File('${savedDir.path}/bottom_left_pass1.png').exists(),
+        isTrue,
+      );
+      expect(
+        await File('${savedDir.path}/bottom_left_pass2.png').exists(),
+        isTrue,
+      );
 
       cubit.retakeCapture();
       expect(cubit.state.capturedData, isNull);

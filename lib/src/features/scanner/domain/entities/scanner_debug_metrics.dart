@@ -4,6 +4,7 @@ class ScannerDebugMetrics {
     this.glareRatio = 0.0,
     this.isBlurry = false,
     this.hasGlare = false,
+    this.cardAutoCropped = false,
     this.activeBottomPass,
     this.parsedName,
     this.parsedNumber,
@@ -20,6 +21,7 @@ class ScannerDebugMetrics {
   final double glareRatio;
   final bool isBlurry;
   final bool hasGlare;
+  final bool cardAutoCropped;
   final String? activeBottomPass;
   final String? parsedName;
   final String? parsedNumber;

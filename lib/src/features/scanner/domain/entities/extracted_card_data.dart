@@ -39,6 +39,7 @@ class CaptureMetrics {
     required this.glareRatio,
     this.isBlurry = false,
     this.hasGlare = false,
+    this.cardAutoCropped = false,
     this.prepMs = 0,
     this.ocrMs = 0,
     this.totalMs = 0,
@@ -49,6 +50,7 @@ class CaptureMetrics {
   final double glareRatio;
   final bool isBlurry;
   final bool hasGlare;
+  final bool cardAutoCropped;
   final int prepMs;
   final int ocrMs;
   final int totalMs;
@@ -59,6 +61,7 @@ class CaptureMetrics {
         'glareRatio': double.parse(glareRatio.toStringAsFixed(4)),
         'isBlurry': isBlurry,
         'hasGlare': hasGlare,
+        'cardAutoCropped': cardAutoCropped,
         'prepMs': prepMs,
         'ocrMs': ocrMs,
         'totalMs': totalMs,

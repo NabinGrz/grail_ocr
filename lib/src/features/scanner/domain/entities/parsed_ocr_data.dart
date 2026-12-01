@@ -5,6 +5,7 @@ class CollectorNumberMatch {
     required this.numerator,
     this.denominator,
     this.setCodeHint,
+    this.regulationMarkHint,
   });
 
   final String rawText;
@@ -12,6 +13,7 @@ class CollectorNumberMatch {
   final String numerator;
   final int? denominator;
   final String? setCodeHint;
+  final String? regulationMarkHint;
 }
 
 class TopStripData {
