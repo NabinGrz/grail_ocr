@@ -1,0 +1,266 @@
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+import '../../data/vision/frame_preprocessor.dart';
+import '../../domain/entities/scan_mode.dart';
+import '../../domain/entities/scanner_debug_metrics.dart';
+import '../../domain/entities/scanner_failure.dart';
+import '../../domain/services/card_scan_pipeline.dart';
+import '../../domain/services/scan_consensus_tracker.dart';
+import 'scanner_state.dart';
+
+class ScannerCubit extends Cubit<ScannerState> {
+  ScannerCubit({
+    required this._pipeline,
+    required this._consensusTracker,
+    this._minFrameInterval = const Duration(milliseconds: 280),
+    Future<void> Function()? hapticFeedback,
+    Future<Directory> Function()? tempDirectoryProvider,
+  })  : _hapticFeedback = hapticFeedback ?? HapticFeedback.mediumImpact,
+        _tempDirectoryProvider = tempDirectoryProvider ?? getTemporaryDirectory,
+        super(const ScannerState());
+
+  final CardScanPipeline _pipeline;
+  final ScanConsensusTracker _consensusTracker;
+  final Duration _minFrameInterval;
+  final Future<void> Function() _hapticFeedback;
+  final Future<Directory> Function() _tempDirectoryProvider;
+
+  bool _isInferenceActive = false;
+  DateTime _lastProcessedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  Map<String, Uint8List> _latestDebugPngs = const {};
+
+  void setCameraReady(bool ready) {
+    emit(state.copyWith(isCameraReady: ready, clearFailure: true));
+  }
+
+  void reportFailure(ScannerFailure failure) {
+    emit(state.copyWith(failure: failure, isProcessingFrame: false));
+  }
+
+  void clearFailure() {
+    emit(state.copyWith(clearFailure: true));
+  }
+
+  void setMode(ScanMode mode) {
+    if (state.mode == mode) {
+      return;
+    }
+    _consensusTracker.reset();
+    _latestDebugPngs = const {};
+    emit(
+      state.copyWith(
+        mode: mode,
+        clearLockedData: true,
+        clearNonBlockingHint: true,
+        clearSavedDebugRoisPath: true,
+        hasDebugSnapshots: false,
+        consensusReason: '',
+        debugMetrics: const ScannerDebugMetrics(),
+        clearFailure: true,
+      ),
+    );
+  }
+
+  void setFlashEnabled(bool enabled) {
+    emit(state.copyWith(isFlashOn: enabled));
+  }
+
+  void toggleDebugOverlay() {
+    final next = !state.showDebugOverlay;
+    if (!next) {
+      _latestDebugPngs = const {};
+    }
+    emit(
+      state.copyWith(
+        showDebugOverlay: next,
+        hasDebugSnapshots: next && _latestDebugPngs.isNotEmpty,
+        clearSavedDebugRoisPath: !next,
+      ),
+    );
+  }
+
+  void selectFinish(CardFinish finish) {
+    emit(state.copyWith(selectedFinish: finish));
+  }
+
+  void resumeScanning() {
+    _consensusTracker.reset();
+    emit(
+      state.copyWith(
+        clearLockedData: true,
+        clearNonBlockingHint: true,
+        selectedFinish: CardFinish.normal,
+        consensusReason: '',
+        clearFailure: true,
+      ),
+    );
+  }
+
+  Future<void> saveDebugRois() async {
+    if (_latestDebugPngs.isEmpty) {
+      emit(
+        state.copyWith(
+          nonBlockingHint: 'No sharp ROI frame captured yet to save.',
+        ),
+      );
+      return;
+    }
+
+    try {
+      final tempDir = await _tempDirectoryProvider();
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final outDir = Directory(p.join(tempDir.path, 'grail_debug_rois_$ts'));
+      await outDir.create(recursive: true);
+
+      for (final entry in _latestDebugPngs.entries) {
+        final file = File(p.join(outDir.path, entry.key));
+        await file.writeAsBytes(entry.value, flush: true);
+      }
+
+      if (!isClosed) {
+        emit(
+          state.copyWith(
+            savedDebugRoisPath: outDir.path,
+            clearFailure: true,
+          ),
+        );
+      }
+    } catch (error) {
+      if (!isClosed) {
+        emit(
+          state.copyWith(
+            failure: ScannerFailure(
+              kind: ScannerFailureKind.unknown,
+              message: 'Failed to save debug ROIs: $error',
+              cause: error,
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  /// Evaluates a single frame if not already processing or locked, enforcing
+  /// ~3-4 FPS throttling without queuing frames.
+  Future<void> processCameraFrame(RawFrameInput Function() frameBuilder) async {
+    if (_isInferenceActive || state.isLocked || !state.isCameraReady) {
+      return;
+    }
+
+    final now = DateTime.now();
+    if (now.difference(_lastProcessedAt) < _minFrameInterval) {
+      return;
+    }
+
+    _isInferenceActive = true;
+    _lastProcessedAt = now;
+    emit(state.copyWith(isProcessingFrame: true));
+
+    try {
+      final frameInput = frameBuilder();
+      final outcome = await _pipeline.processFrame(frameInput);
+
+      if (isClosed) {
+        return;
+      }
+
+      if (outcome.debugPngs.isNotEmpty) {
+        _latestDebugPngs = outcome.debugPngs;
+      }
+
+      if (outcome.extractionResult == null) {
+        emit(
+          state.copyWith(
+            isProcessingFrame: false,
+            debugMetrics: outcome.debugMetrics,
+            nonBlockingHint: outcome.nonBlockingHint,
+            clearNonBlockingHint: outcome.nonBlockingHint == null,
+            hasDebugSnapshots: _latestDebugPngs.isNotEmpty,
+            clearFailure: true,
+          ),
+        );
+        return;
+      }
+
+      final decision = _consensusTracker.recordFrame(outcome.extractionResult!);
+      final metricsWithVotes = ScannerDebugMetrics(
+        sharpnessScore: outcome.debugMetrics.sharpnessScore,
+        glareRatio: outcome.debugMetrics.glareRatio,
+        rejectedByBlurGate: outcome.debugMetrics.rejectedByBlurGate,
+        rejectedByGlareGate: outcome.debugMetrics.rejectedByGlareGate,
+        activeBottomPass: outcome.debugMetrics.activeBottomPass,
+        roiOcrTexts: outcome.debugMetrics.roiOcrTexts,
+        detectedBarcodes: outcome.debugMetrics.detectedBarcodes,
+        fieldVotes: decision.fieldVotes,
+        latencyMs: outcome.debugMetrics.latencyMs,
+        statusNote: outcome.debugMetrics.statusNote,
+      );
+
+      if (decision.isLocked) {
+        String? jpegPath;
+        final jpegBytes = decision.sharpestCroppedCardJpegBytes;
+        if (jpegBytes != null && jpegBytes.isNotEmpty) {
+          final tempDir = await _tempDirectoryProvider();
+          final ts = DateTime.now().millisecondsSinceEpoch;
+          final file = File(p.join(tempDir.path, 'grail_card_$ts.jpg'));
+          await file.writeAsBytes(jpegBytes, flush: true);
+          jpegPath = file.path;
+        }
+
+        await _hapticFeedback();
+        if (isClosed) {
+          return;
+        }
+
+        emit(
+          state.copyWith(
+            isProcessingFrame: false,
+            debugMetrics: metricsWithVotes,
+            lockedData: decision.extractedData.copyWith(
+              croppedCardJpegPath: jpegPath,
+            ),
+            consensusReason: decision.reason,
+            clearNonBlockingHint: true,
+            hasDebugSnapshots: _latestDebugPngs.isNotEmpty,
+            clearFailure: true,
+          ),
+        );
+      } else {
+        emit(
+          state.copyWith(
+            isProcessingFrame: false,
+            debugMetrics: metricsWithVotes,
+            consensusReason: decision.reason,
+            clearNonBlockingHint: true,
+            hasDebugSnapshots: _latestDebugPngs.isNotEmpty,
+            clearFailure: true,
+          ),
+        );
+      }
+    } catch (error) {
+      if (isClosed) {
+        return;
+      }
+      final failure = error is ScannerFailure
+          ? error
+          : ScannerFailure(
+              kind: ScannerFailureKind.unknown,
+              message: 'Scan frame processing failed: $error',
+              cause: error,
+            );
+      emit(
+        state.copyWith(
+          isProcessingFrame: false,
+          failure: failure,
+        ),
+      );
+    } finally {
+      _isInferenceActive = false;
+    }
+  }
+}
