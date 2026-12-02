@@ -10,6 +10,7 @@ class DebugMetricsOverlay extends StatelessWidget {
     required this.onSaveDebugRois,
     this.hasDebugSnapshots = false,
     this.savedDebugRoisPath,
+    this.onShareDebugRois,
     this.forcePaddleForBottom = false,
     this.onToggleForcePaddle,
   });
@@ -18,6 +19,7 @@ class DebugMetricsOverlay extends StatelessWidget {
   final VoidCallback onSaveDebugRois;
   final bool hasDebugSnapshots;
   final String? savedDebugRoisPath;
+  final VoidCallback? onShareDebugRois;
   final bool forcePaddleForBottom;
   final VoidCallback? onToggleForcePaddle;
 
@@ -30,8 +32,8 @@ class DebugMetricsOverlay extends StatelessWidget {
     final qualityLabel = metrics.isBlurry
         ? 'BLUR WARN'
         : metrics.hasGlare
-            ? 'GLARE WARN'
-            : 'OK';
+        ? 'GLARE WARN'
+        : 'OK';
 
     return Container(
       width: double.infinity,
@@ -87,6 +89,23 @@ class DebugMetricsOverlay extends StatelessWidget {
                     style: TextStyle(fontSize: 11),
                   ),
                 ),
+                if (onShareDebugRois != null) ...[
+                  const SizedBox(width: 4),
+                  TextButton.icon(
+                    onPressed: hasDebugSnapshots ? onShareDebugRois : null,
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 4,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      foregroundColor: Colors.amberAccent,
+                    ),
+                    icon: const Icon(Icons.share, size: 14),
+                    label: const Text('Share', style: TextStyle(fontSize: 11)),
+                  ),
+                ],
               ],
             ),
             Text(
@@ -118,6 +137,21 @@ class DebugMetricsOverlay extends StatelessWidget {
                 'afLock=${_lockStatusLabel(metrics.afLockApplied)} | '
                 'aeLock=${_lockStatusLabel(metrics.aeLockApplied)}',
               ),
+            if (metrics.autoCropStrategy != null ||
+                metrics.autoCropFallbackReason != null)
+              Text(_buildCropDiagnosticLine(metrics)),
+            if (metrics.blMeanLuma != null ||
+                metrics.brMeanLuma != null ||
+                metrics.roiMeanLuma != null)
+              Text(_buildLumaDiagnosticLine(metrics)),
+            if (metrics.ocrPassSequence.isNotEmpty)
+              Text(
+                'Passes(${metrics.ocrPassSequence.length}): '
+                '${metrics.ocrPassSequence.join("; ")} '
+                '| #=${metrics.collectorNumberPass ?? "none"}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
             const SizedBox(height: 4),
             Wrap(
               spacing: 8,
@@ -130,8 +164,9 @@ class DebugMetricsOverlay extends StatelessWidget {
                     style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
                   ),
                   selected: forcePaddleForBottom,
-                  onSelected:
-                      onToggleForcePaddle == null ? null : (_) => onToggleForcePaddle!(),
+                  onSelected: onToggleForcePaddle == null
+                      ? null
+                      : (_) => onToggleForcePaddle!(),
                   visualDensity: VisualDensity.compact,
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -167,11 +202,7 @@ class DebugMetricsOverlay extends StatelessWidget {
               Text('Barcode: ${metrics.detectedBarcodes.join(", ")}'),
             if (roiSummary.isNotEmpty) ...[
               const SizedBox(height: 4),
-              Text(
-                roiSummary,
-                maxLines: 5,
-                overflow: TextOverflow.ellipsis,
-              ),
+              Text(roiSummary, maxLines: 5, overflow: TextOverflow.ellipsis),
             ],
             if (savedDebugRoisPath != null) ...[
               const SizedBox(height: 4),
@@ -193,5 +224,47 @@ class DebugMetricsOverlay extends StatelessWidget {
       return '-';
     }
     return applied ? 'ON' : 'OFF';
+  }
+
+  static String _buildCropDiagnosticLine(ScannerDebugMetrics metrics) {
+    final head = metrics.cardAutoCropped
+        ? 'AUTO(${metrics.autoCropStrategy ?? "canny"})'
+        : 'FALLBACK(${metrics.autoCropFallbackReason ?? "?"})';
+    final parts = <String>[head];
+    if (metrics.autoCropAreaFraction != null) {
+      parts.add('area=${metrics.autoCropAreaFraction!.toStringAsFixed(2)}');
+    }
+    if (metrics.autoCropAspectRatio != null) {
+      parts.add('ar=${metrics.autoCropAspectRatio!.toStringAsFixed(2)}');
+    }
+    if (metrics.warpMinEdgeRatio != null) {
+      parts.add('edge=${metrics.warpMinEdgeRatio!.toStringAsFixed(2)}');
+    }
+    if (metrics.warpMinCornerAngleDeg != null &&
+        metrics.warpMaxCornerAngleDeg != null) {
+      parts.add(
+        'ang=${metrics.warpMinCornerAngleDeg!.round()}-${metrics.warpMaxCornerAngleDeg!.round()}',
+      );
+    }
+    return 'Crop: ${parts.join(" | ")}';
+  }
+
+  static String _buildLumaDiagnosticLine(ScannerDebugMetrics metrics) {
+    String fmt(double? luma, bool? isDark) {
+      if (luma == null) {
+        return '-';
+      }
+      final tag = isDark == null ? '' : (isDark ? '(DARK)' : '(LIGHT)');
+      return '${luma.toStringAsFixed(0)}$tag';
+    }
+
+    if (metrics.blMeanLuma != null || metrics.brMeanLuma != null) {
+      return 'Luma(thr=${kDarkCornerLuminanceThreshold.toInt()}/${kDarkRoiMeanLuminanceThreshold.toInt()}): '
+          'BL=${fmt(metrics.blMeanLuma, metrics.blIsDark)} '
+          'BR=${fmt(metrics.brMeanLuma, metrics.brIsDark)} '
+          'Strip=${fmt(metrics.roiMeanLuma, metrics.roiIsDark)}';
+    }
+    return 'Luma(thr=${kDarkRoiMeanLuminanceThreshold.toInt()}): '
+        'Slab=${fmt(metrics.roiMeanLuma, metrics.roiIsDark)}';
   }
 }

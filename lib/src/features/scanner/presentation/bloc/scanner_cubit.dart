@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -6,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 
 import '../../data/vision/frame_preprocessor.dart';
 import '../../domain/entities/extracted_card_data.dart';
@@ -46,20 +48,32 @@ class BestFrameSelection {
   final bool? aeLockApplied;
 }
 
+typedef DebugFileSharer = Future<void> Function(
+  List<String> filePaths, {
+  String? subject,
+  String? text,
+});
+
 class ScannerCubit extends Cubit<ScannerState> {
   ScannerCubit({
     required this._pipeline,
     Future<void> Function()? hapticFeedback,
     Future<Directory> Function()? tempDirectoryProvider,
+    DebugFileSharer? debugFileSharer,
   })  : _hapticFeedback = hapticFeedback ?? HapticFeedback.mediumImpact,
         _tempDirectoryProvider = tempDirectoryProvider ?? getTemporaryDirectory,
+        _debugFileSharer = debugFileSharer ?? _defaultDebugFileSharer,
         super(const ScannerState());
 
   final CardScanPipeline _pipeline;
   final Future<void> Function() _hapticFeedback;
   final Future<Directory> Function() _tempDirectoryProvider;
+  final DebugFileSharer _debugFileSharer;
 
   CaptureDebugSource? _latestDebugSource;
+  Uint8List? _latestDebugRawJpegBytes;
+  Size? _latestDebugViewportSize;
+  NormalizedRect? _latestDebugNormalizedGuide;
 
   void setCameraReady(bool ready) {
     emit(
@@ -86,11 +100,24 @@ class ScannerCubit extends Cubit<ScannerState> {
     emit(state.copyWith(clearFailure: true));
   }
 
+  void _clearDebugSources() {
+    _latestDebugSource = null;
+    _latestDebugRawJpegBytes = null;
+    _latestDebugViewportSize = null;
+    _latestDebugNormalizedGuide = null;
+  }
+
+  @override
+  Future<void> close() {
+    _clearDebugSources();
+    return super.close();
+  }
+
   void setMode(ScanMode mode) {
     if (state.mode == mode) {
       return;
     }
-    _latestDebugSource = null;
+    _clearDebugSources();
     emit(
       state.copyWith(
         mode: mode,
@@ -225,12 +252,16 @@ class ScannerCubit extends Cubit<ScannerState> {
       );
 
       final outcome = await _pipeline.processCapturedPhoto(input);
+      final debugRawBytes = kDebugMode ? _readBytesBestEffort(photoPath) : null;
 
       await _emitExtractionOutcome(
         outcome,
         focusMs: focusMs,
         afLockApplied: afLockApplied,
         aeLockApplied: aeLockApplied,
+        debugRawJpegBytes: debugRawBytes,
+        debugViewportSize: viewportSize,
+        debugNormalizedGuide: input.normalizedGuide,
       );
     } catch (error) {
       if (isClosed) {
@@ -401,12 +432,17 @@ class ScannerCubit extends Cubit<ScannerState> {
         blurRetryCount: selection.blurRetryCount,
         captureMs: selection.captureMs,
       );
+      final debugRawBytes =
+          kDebugMode ? _readBytesBestEffort(selection.rawPhotoPath) : null;
 
       await _emitExtractionOutcome(
         outcome,
         focusMs: selection.focusMs,
         afLockApplied: selection.afLockApplied,
         aeLockApplied: selection.aeLockApplied,
+        debugRawJpegBytes: debugRawBytes,
+        debugViewportSize: _deriveViewportSize(selection.input.previewAspectRatio),
+        debugNormalizedGuide: selection.input.normalizedGuide,
       );
     } catch (error) {
       if (isClosed) {
@@ -529,12 +565,18 @@ class ScannerCubit extends Cubit<ScannerState> {
     required int focusMs,
     required bool? afLockApplied,
     required bool? aeLockApplied,
+    Uint8List? debugRawJpegBytes,
+    Size? debugViewportSize,
+    NormalizedRect? debugNormalizedGuide,
   }) async {
     if (isClosed) {
       return;
     }
 
     _latestDebugSource = outcome.debugSource;
+    _latestDebugRawJpegBytes = kDebugMode ? debugRawJpegBytes : null;
+    _latestDebugViewportSize = kDebugMode ? debugViewportSize : null;
+    _latestDebugNormalizedGuide = kDebugMode ? debugNormalizedGuide : null;
     await _hapticFeedback();
     if (isClosed) {
       return;
@@ -561,6 +603,27 @@ class ScannerCubit extends Cubit<ScannerState> {
         '${finalMetrics.focusMs},'
         '${finalMetrics.captureMs}',
       );
+      debugPrint(
+        'GRAIL_PREP,${outcome.extractedData.mode.name},'
+        '${finalMetrics.cardAutoCropped},'
+        '${finalMetrics.autoCropStrategy ?? ""},'
+        '${finalMetrics.autoCropFallbackReason ?? ""},'
+        '${finalMetrics.autoCropAreaFraction?.toStringAsFixed(4) ?? ""},'
+        '${finalMetrics.autoCropAspectRatio?.toStringAsFixed(4) ?? ""},'
+        '${finalMetrics.warpMinEdgeRatio?.toStringAsFixed(4) ?? ""},'
+        '${finalMetrics.warpMinCornerAngleDeg?.toStringAsFixed(1) ?? ""},'
+        '${finalMetrics.warpMaxCornerAngleDeg?.toStringAsFixed(1) ?? ""},'
+        '${finalMetrics.blMeanLuma?.toStringAsFixed(1) ?? ""},'
+        '${finalMetrics.blIsDark},'
+        '${finalMetrics.brMeanLuma?.toStringAsFixed(1) ?? ""},'
+        '${finalMetrics.brIsDark},'
+        '${finalMetrics.roiMeanLuma?.toStringAsFixed(1) ?? ""},'
+        '${finalMetrics.roiIsDark},'
+        '$kDarkCornerLuminanceThreshold,'
+        '$kDarkRoiMeanLuminanceThreshold,'
+        '${finalMetrics.ocrPassSequence.join(";")},'
+        '${finalMetrics.collectorNumberPass ?? ""}',
+      );
     }
 
     emit(
@@ -576,7 +639,7 @@ class ScannerCubit extends Cubit<ScannerState> {
     );
   }
 
-  Future<void> saveDebugRois() async {
+  Future<String?> saveDebugRois() async {
     final source = _latestDebugSource;
     if (source == null) {
       emit(
@@ -584,10 +647,13 @@ class ScannerCubit extends Cubit<ScannerState> {
           nonBlockingHint: 'Capture a card photo first to save debug ROIs.',
         ),
       );
-      return;
+      return null;
     }
 
     try {
+      final scanTimestamp = _formatScanTimestamp(
+        source.capturedAt ?? DateTime.now(),
+      );
       final pngMap = await FramePreprocessor.encodeDebugRoiPngs(
         croppedCard: source.croppedCard,
         mode: source.mode,
@@ -595,6 +661,13 @@ class ScannerCubit extends Cubit<ScannerState> {
         bottomLeftCorner: source.bottomLeftCorner,
         bottomRightCorner: source.bottomRightCorner,
         roiTriPass: source.roiTriPass,
+        filenamePrefix: scanTimestamp,
+        includePassLabels: true,
+        includeAnnotatedArtifacts: kDebugMode,
+        debugGeometry: source.debugGeometry,
+        rawJpegBytes: kDebugMode ? _latestDebugRawJpegBytes : null,
+        previewAspectRatio: source.previewAspectRatio,
+        sensorOrientation: source.sensorOrientation,
       );
       final tempDir = await _tempDirectoryProvider();
       final ts = DateTime.now().millisecondsSinceEpoch;
@@ -608,6 +681,27 @@ class ScannerCubit extends Cubit<ScannerState> {
         );
       }
 
+      if (kDebugMode) {
+        final rawBytes = _latestDebugRawJpegBytes;
+        if (rawBytes != null) {
+          await File(
+            p.join(outDir.path, '${scanTimestamp}_original_raw.jpg'),
+          ).writeAsBytes(rawBytes, flush: true);
+        }
+        final metaJson = _buildDebugCaptureMetaJson(
+          source: source,
+          metrics: state.debugMetrics,
+          viewportSize: _latestDebugViewportSize,
+          normalizedGuide: _latestDebugNormalizedGuide,
+        );
+        await File(
+          p.join(outDir.path, '${scanTimestamp}_capture_meta.json'),
+        ).writeAsString(
+          const JsonEncoder.withIndent('  ').convert(metaJson),
+          flush: true,
+        );
+      }
+
       if (!isClosed) {
         emit(
           state.copyWith(
@@ -616,6 +710,7 @@ class ScannerCubit extends Cubit<ScannerState> {
           ),
         );
       }
+      return outDir.path;
     } catch (error) {
       if (!isClosed) {
         emit(
@@ -628,7 +723,195 @@ class ScannerCubit extends Cubit<ScannerState> {
           ),
         );
       }
+      return null;
     }
+  }
+
+  Future<void> shareDebugRois() async {
+    var savedPath = state.savedDebugRoisPath;
+    if (savedPath == null || !Directory(savedPath).existsSync()) {
+      savedPath = await saveDebugRois();
+    }
+    if (savedPath == null || isClosed) {
+      return;
+    }
+
+    try {
+      final filePaths = Directory(savedPath)
+          .listSync()
+          .whereType<File>()
+          .where((f) {
+            final lower = f.path.toLowerCase();
+            return lower.endsWith('.png') ||
+                lower.endsWith('.jpg') ||
+                lower.endsWith('.json');
+          })
+          .map((f) => f.path)
+          .toList()
+        ..sort();
+
+      if (filePaths.isEmpty) {
+        if (!isClosed) {
+          emit(
+            state.copyWith(
+              nonBlockingHint: 'No debug ROI files found to share.',
+            ),
+          );
+        }
+        return;
+      }
+
+      final stamp = _formatScanTimestamp(
+        _latestDebugSource?.capturedAt ?? DateTime.now(),
+      );
+      await _debugFileSharer(
+        filePaths,
+        subject: 'Grail OCR Debug ROIs ($stamp)',
+        text: 'Debug ROI artifacts from scan $stamp',
+      );
+    } catch (error) {
+      if (!isClosed) {
+        emit(
+          state.copyWith(
+            failure: ScannerFailure(
+              kind: ScannerFailureKind.unknown,
+              message: 'Failed to share debug ROIs: $error',
+              cause: error,
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  static String _formatScanTimestamp(DateTime dt) {
+    final y = dt.year.toString().padLeft(4, '0');
+    final m = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    return '$y$m${d}_$hh$mm';
+  }
+
+  static Future<void> _defaultDebugFileSharer(
+    List<String> filePaths, {
+    String? subject,
+    String? text,
+  }) async {
+    await SharePlus.instance.share(
+      ShareParams(
+        files: [
+          for (final path in filePaths)
+            XFile(path, mimeType: _mimeTypeForDebugArtifact(path)),
+        ],
+        subject: subject,
+        text: text,
+      ),
+    );
+  }
+
+  static String _mimeTypeForDebugArtifact(String path) {
+    final lower = path.toLowerCase();
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+      return 'image/jpeg';
+    }
+    if (lower.endsWith('.json')) {
+      return 'application/json';
+    }
+    return 'image/png';
+  }
+
+  static Uint8List? _readBytesBestEffort(String path) {
+    try {
+      final file = File(path);
+      if (file.existsSync()) {
+        return file.readAsBytesSync();
+      }
+    } catch (_) {
+      // Best-effort debug copy only.
+    }
+    return null;
+  }
+
+  static Size? _deriveViewportSize(double previewAspectRatio) {
+    if (previewAspectRatio <= 0) {
+      return null;
+    }
+    return Size(1000.0 * previewAspectRatio, 1000.0);
+  }
+
+  static Map<String, Object?> _buildDebugCaptureMetaJson({
+    required CaptureDebugSource source,
+    required ScannerDebugMetrics metrics,
+    Size? viewportSize,
+    NormalizedRect? normalizedGuide,
+  }) {
+    final geom = source.debugGeometry;
+    final warpQuadInFrame = (geom?.warpQuadInSearch != null && geom != null)
+        ? [
+            for (final pt in geom.warpQuadInSearch!)
+              [geom.searchRect.x + pt[0], geom.searchRect.y + pt[1]],
+          ]
+        : null;
+
+    Map<String, Object?>? roiRectsInFrame;
+    if (geom != null && !metrics.cardAutoCropped) {
+      roiRectsInFrame = {
+        for (final entry in geom.roiRectsInCard.entries)
+          entry.key: {
+            'x': geom.fallbackRect.x + entry.value.x,
+            'y': geom.fallbackRect.y + entry.value.y,
+            'width': entry.value.width,
+            'height': entry.value.height,
+          },
+      };
+    }
+
+    return {
+      'capturedAt': (source.capturedAt ?? DateTime.now()).toIso8601String(),
+      'mode': source.mode.name,
+      'viewportSize': viewportSize != null
+          ? {'width': viewportSize.width, 'height': viewportSize.height}
+          : null,
+      'previewAspectRatio': source.previewAspectRatio,
+      'sensorOrientation': source.sensorOrientation,
+      'rawFrameSize': geom != null
+          ? {'width': geom.rawFrameWidth, 'height': geom.rawFrameHeight}
+          : null,
+      'guideRect': {
+        'normalized': normalizedGuide != null
+            ? {
+                'left': normalizedGuide.left,
+                'top': normalizedGuide.top,
+                'width': normalizedGuide.width,
+                'height': normalizedGuide.height,
+              }
+            : null,
+        'framePx': geom?.guideRect.toJson(),
+      },
+      'searchRect': geom?.searchRect.toJson(),
+      'fallbackRect': geom?.fallbackRect.toJson(),
+      'croppedCardSize': geom != null
+          ? {'width': geom.cardWidth, 'height': geom.cardHeight}
+          : {
+              'width': source.croppedCard.width,
+              'height': source.croppedCard.height,
+            },
+      'cardAutoCropped': metrics.cardAutoCropped,
+      'autoCropStrategy': metrics.autoCropStrategy,
+      'autoCropFallbackReason': metrics.autoCropFallbackReason,
+      'autoCropAreaFraction': metrics.autoCropAreaFraction,
+      'autoCropAspectRatio': metrics.autoCropAspectRatio,
+      'warpQuadInSearch': geom?.warpQuadInSearch,
+      'warpQuadInFrame': warpQuadInFrame,
+      'roiRectsInCard': geom != null
+          ? {
+              for (final entry in geom.roiRectsInCard.entries)
+                entry.key: entry.value.toJson(),
+            }
+          : null,
+      'roiRectsInFrame': roiRectsInFrame,
+    };
   }
 
   void _deleteRawTempPhoto(String photoPath) {

@@ -8,6 +8,21 @@ class ScannerDebugMetrics {
     this.isBlurry = false,
     this.hasGlare = false,
     this.cardAutoCropped = false,
+    this.autoCropStrategy,
+    this.autoCropFallbackReason,
+    this.autoCropAreaFraction,
+    this.autoCropAspectRatio,
+    this.warpMinEdgeRatio,
+    this.warpMinCornerAngleDeg,
+    this.warpMaxCornerAngleDeg,
+    this.blMeanLuma,
+    this.brMeanLuma,
+    this.roiMeanLuma,
+    this.blIsDark,
+    this.brIsDark,
+    this.roiIsDark,
+    this.ocrPassSequence = const [],
+    this.collectorNumberPass,
     this.activeBottomPass,
     this.parsedName,
     this.parsedNumber,
@@ -34,6 +49,21 @@ class ScannerDebugMetrics {
   final bool isBlurry;
   final bool hasGlare;
   final bool cardAutoCropped;
+  final String? autoCropStrategy;
+  final String? autoCropFallbackReason;
+  final double? autoCropAreaFraction;
+  final double? autoCropAspectRatio;
+  final double? warpMinEdgeRatio;
+  final double? warpMinCornerAngleDeg;
+  final double? warpMaxCornerAngleDeg;
+  final double? blMeanLuma;
+  final double? brMeanLuma;
+  final double? roiMeanLuma;
+  final bool? blIsDark;
+  final bool? brIsDark;
+  final bool? roiIsDark;
+  final List<String> ocrPassSequence;
+  final String? collectorNumberPass;
   final String? activeBottomPass;
   final String? parsedName;
   final String? parsedNumber;
@@ -70,6 +100,21 @@ class ScannerDebugMetrics {
       isBlurry: isBlurry,
       hasGlare: hasGlare,
       cardAutoCropped: cardAutoCropped,
+      autoCropStrategy: autoCropStrategy,
+      autoCropFallbackReason: autoCropFallbackReason,
+      autoCropAreaFraction: autoCropAreaFraction,
+      autoCropAspectRatio: autoCropAspectRatio,
+      warpMinEdgeRatio: warpMinEdgeRatio,
+      warpMinCornerAngleDeg: warpMinCornerAngleDeg,
+      warpMaxCornerAngleDeg: warpMaxCornerAngleDeg,
+      blMeanLuma: blMeanLuma,
+      brMeanLuma: brMeanLuma,
+      roiMeanLuma: roiMeanLuma,
+      blIsDark: blIsDark,
+      brIsDark: brIsDark,
+      roiIsDark: roiIsDark,
+      ocrPassSequence: ocrPassSequence,
+      collectorNumberPass: collectorNumberPass,
       activeBottomPass: activeBottomPass,
       parsedName: parsedName,
       parsedNumber: parsedNumber,

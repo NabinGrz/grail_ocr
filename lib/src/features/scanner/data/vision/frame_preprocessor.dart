@@ -10,6 +10,51 @@ import '../../domain/entities/scan_mode.dart';
 import '../../domain/entities/scanner_failure.dart';
 import '../../domain/services/on_device_vision_engine.dart';
 
+class PixelRect {
+  const PixelRect({
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+  });
+
+  final int x;
+  final int y;
+  final int width;
+  final int height;
+
+  Map<String, int> toJson() => {
+        'x': x,
+        'y': y,
+        'width': width,
+        'height': height,
+      };
+}
+
+class PreprocessDebugGeometry {
+  const PreprocessDebugGeometry({
+    required this.rawFrameWidth,
+    required this.rawFrameHeight,
+    required this.guideRect,
+    required this.searchRect,
+    required this.fallbackRect,
+    required this.cardWidth,
+    required this.cardHeight,
+    required this.roiRectsInCard,
+    this.warpQuadInSearch,
+  });
+
+  final int rawFrameWidth;
+  final int rawFrameHeight;
+  final PixelRect guideRect;
+  final PixelRect searchRect;
+  final PixelRect fallbackRect;
+  final int cardWidth;
+  final int cardHeight;
+  final Map<String, PixelRect> roiRectsInCard;
+  final List<List<double>>? warpQuadInSearch;
+}
+
 const double kDefaultSharpnessThreshold = 40.0;
 const double kDefaultGlareThreshold = 0.30;
 const double kDefaultLocalGlareThreshold = 0.18;
@@ -132,6 +177,20 @@ class PreprocessedPhotoResult {
     this.localGlareRatio = 0.0,
     this.glareZone,
     this.zoneGlareRatios = const {},
+    this.autoCropStrategy = 'fallback',
+    this.autoCropFallbackReason = 'none',
+    this.autoCropAreaFraction,
+    this.autoCropAspectRatio,
+    this.warpMinEdgeRatio,
+    this.warpMinCornerAngleDeg,
+    this.warpMaxCornerAngleDeg,
+    this.blMeanLuma,
+    this.brMeanLuma,
+    this.roiMeanLuma,
+    this.blIsDark,
+    this.brIsDark,
+    this.roiIsDark,
+    this.debugGeometry,
     this.croppedCardJpegPath,
     this.topStrip,
     this.bottomLeftCorner,
@@ -150,6 +209,20 @@ class PreprocessedPhotoResult {
   final double localGlareRatio;
   final String? glareZone;
   final Map<String, double> zoneGlareRatios;
+  final String autoCropStrategy;
+  final String autoCropFallbackReason;
+  final double? autoCropAreaFraction;
+  final double? autoCropAspectRatio;
+  final double? warpMinEdgeRatio;
+  final double? warpMinCornerAngleDeg;
+  final double? warpMaxCornerAngleDeg;
+  final double? blMeanLuma;
+  final double? brMeanLuma;
+  final double? roiMeanLuma;
+  final bool? blIsDark;
+  final bool? brIsDark;
+  final bool? roiIsDark;
+  final PreprocessDebugGeometry? debugGeometry;
   final String? croppedCardJpegPath;
   final VisionImagePayload? topStrip;
   final CornerTriPassPayload? bottomLeftCorner;
@@ -188,10 +261,32 @@ class FramePreprocessor {
     CornerTriPassPayload? bottomLeftCorner,
     CornerTriPassPayload? bottomRightCorner,
     TriPassPayload? roiTriPass,
+    String? filenamePrefix,
+    bool includePassLabels = false,
+    bool includeAnnotatedArtifacts = false,
+    PreprocessDebugGeometry? debugGeometry,
+    Uint8List? rawJpegBytes,
+    double? previewAspectRatio,
+    int sensorOrientation = 90,
   }) async {
     try {
       return await Isolate.run(() {
         final out = <String, Uint8List>{};
+        String nameFor(String roiName, {String ext = 'png'}) =>
+            (filenamePrefix == null || filenamePrefix.isEmpty)
+                ? '$roiName.$ext'
+                : '${filenamePrefix}_$roiName.$ext';
+
+        String passName(String base, int passNum, String? label) {
+          if (!includePassLabels) {
+            return '${base}_pass$passNum';
+          }
+          final cleanLabel =
+              (label ?? '').replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
+          final suffix = cleanLabel.isEmpty ? '' : '_$cleanLabel';
+          return '${base}_pass$passNum$suffix';
+        }
+
         final cardMat = cv.Mat.fromList(
           croppedCard.height,
           croppedCard.width,
@@ -199,12 +294,135 @@ class FramePreprocessor {
           croppedCard.bgrBytes,
         );
         try {
-          out['cropped_card.png'] = _encodePng(cardMat);
+          out[nameFor('cropped_card')] = _encodePng(cardMat);
+          if (includeAnnotatedArtifacts && debugGeometry != null) {
+            final annotatedCard = cardMat.clone();
+            try {
+              final scaleX =
+                  croppedCard.width / math.max(1, debugGeometry.cardWidth);
+              final scaleY =
+                  croppedCard.height / math.max(1, debugGeometry.cardHeight);
+              final palette = <String, cv.Scalar>{
+                'topStrip': cv.Scalar(0, 220, 255, 255),
+                'bottomLeft': cv.Scalar(0, 255, 120, 255),
+                'bottomRight': cv.Scalar(255, 200, 0, 255),
+                'bottomStrip': cv.Scalar(255, 80, 255, 255),
+                'slabLabel': cv.Scalar(255, 220, 0, 255),
+                'slabLeft': cv.Scalar(0, 255, 120, 255),
+                'slabRight': cv.Scalar(0, 180, 255, 255),
+              };
+              for (final entry in debugGeometry.roiRectsInCard.entries) {
+                final r = entry.value;
+                final scaledRect = cv.Rect(
+                  (r.x * scaleX).round().clamp(0, croppedCard.width - 2),
+                  (r.y * scaleY).round().clamp(0, croppedCard.height - 2),
+                  math.max(2, (r.width * scaleX).round()),
+                  math.max(2, (r.height * scaleY).round()),
+                );
+                final color =
+                    palette[entry.key] ?? cv.Scalar(255, 255, 255, 255);
+                _drawLabeledRect(
+                  annotatedCard,
+                  scaledRect,
+                  entry.key,
+                  color,
+                );
+              }
+              out[nameFor('debug_cropped_rois')] = _encodePng(annotatedCard);
+            } finally {
+              annotatedCard.dispose();
+            }
+          }
         } finally {
           cardMat.dispose();
         }
 
-        void encodeGray(String filename, VisionImagePayload? payload) {
+        if (includeAnnotatedArtifacts &&
+            rawJpegBytes != null &&
+            debugGeometry != null) {
+          final decodedRaw = cv.imdecode(rawJpegBytes, cv.IMREAD_COLOR);
+          if (!decodedRaw.isEmpty) {
+            cv.Mat? rotatedRaw;
+            try {
+              final previewIsPortrait = (previewAspectRatio ?? 0.5) < 1.0;
+              final decodedIsLandscape = decodedRaw.cols > decodedRaw.rows;
+              final needsRotation =
+                  (previewIsPortrait && decodedIsLandscape) ||
+                  (!previewIsPortrait &&
+                      !decodedIsLandscape &&
+                      decodedRaw.rows > decodedRaw.cols);
+              final uprightRaw =
+                  needsRotation && (sensorOrientation % 360) != 0
+                      ? (rotatedRaw =
+                          _rotateToUpright(decodedRaw, sensorOrientation))
+                      : decodedRaw;
+              final annotatedFrame = uprightRaw.clone();
+              try {
+                _drawLabeledRect(
+                  annotatedFrame,
+                  _pixelToCvRect(debugGeometry.searchRect),
+                  'searchRect',
+                  cv.Scalar(255, 255, 0, 255),
+                );
+                _drawLabeledRect(
+                  annotatedFrame,
+                  _pixelToCvRect(debugGeometry.fallbackRect),
+                  'fallbackRect',
+                  cv.Scalar(80, 255, 80, 255),
+                );
+                _drawLabeledRect(
+                  annotatedFrame,
+                  _pixelToCvRect(debugGeometry.guideRect),
+                  'guideRect',
+                  cv.Scalar(0, 215, 255, 255),
+                );
+                final quad = debugGeometry.warpQuadInSearch;
+                if (quad != null && quad.length == 4) {
+                  final sx = debugGeometry.searchRect.x;
+                  final sy = debugGeometry.searchRect.y;
+                  for (var i = 0; i < 4; i++) {
+                    final a = quad[i];
+                    final b = quad[(i + 1) % 4];
+                    cv.line(
+                      annotatedFrame,
+                      cv.Point((sx + a[0]).round(), (sy + a[1]).round()),
+                      cv.Point((sx + b[0]).round(), (sy + b[1]).round()),
+                      cv.Scalar(255, 0, 255, 255),
+                      thickness: 3,
+                    );
+                  }
+                }
+                final params = cv.VecI32.fromList([
+                  cv.IMWRITE_JPEG_QUALITY,
+                  90,
+                ]);
+                try {
+                  final (ok, encoded) = cv.imencode(
+                    '.jpg',
+                    annotatedFrame,
+                    params: params,
+                  );
+                  if (ok) {
+                    out[nameFor('debug_frame_guides', ext: 'jpg')] = encoded;
+                  }
+                } finally {
+                  params.dispose();
+                }
+              } finally {
+                annotatedFrame.dispose();
+              }
+            } finally {
+              if (rotatedRaw != null && !identical(rotatedRaw, decodedRaw)) {
+                rotatedRaw.dispose();
+              }
+              decodedRaw.dispose();
+            }
+          } else {
+            decodedRaw.dispose();
+          }
+        }
+
+        void encodeGray(String roiName, VisionImagePayload? payload) {
           if (payload == null) {
             return;
           }
@@ -229,27 +447,50 @@ class FramePreprocessor {
             grayBytes,
           );
           try {
-            out[filename] = _encodePng(mat);
+            out[nameFor(roiName)] = _encodePng(mat);
           } finally {
             mat.dispose();
           }
         }
 
         if (mode == ScanMode.raw) {
-          encodeGray('top_strip.png', topStrip);
-          encodeGray('bottom_left_pass1.png', bottomLeftCorner?.pass1);
-          encodeGray('bottom_left_pass2.png', bottomLeftCorner?.pass2);
-          encodeGray('bottom_left_pass3.png', bottomLeftCorner?.pass3);
-          encodeGray('bottom_right_pass1.png', bottomRightCorner?.pass1);
-          encodeGray('bottom_right_pass2.png', bottomRightCorner?.pass2);
-          encodeGray('bottom_right_pass3.png', bottomRightCorner?.pass3);
-          encodeGray('bottom_strip_raw.png', roiTriPass?.rawGray);
-          encodeGray('bottom_strip_clahe.png', roiTriPass?.clahe);
-          encodeGray('bottom_strip_inverted.png', roiTriPass?.inverted);
+          encodeGray(includePassLabels ? 'topStrip' : 'top_strip', topStrip);
+          final blBase = includePassLabels ? 'bottomLeft' : 'bottom_left';
+          encodeGray(
+            passName(blBase, 1, bottomLeftCorner?.pass1Label),
+            bottomLeftCorner?.pass1,
+          );
+          encodeGray(
+            passName(blBase, 2, bottomLeftCorner?.pass2Label),
+            bottomLeftCorner?.pass2,
+          );
+          encodeGray(
+            passName(blBase, 3, bottomLeftCorner?.pass3Label),
+            bottomLeftCorner?.pass3,
+          );
+          final brBase = includePassLabels ? 'bottomRight' : 'bottom_right';
+          encodeGray(
+            passName(brBase, 1, bottomRightCorner?.pass1Label),
+            bottomRightCorner?.pass1,
+          );
+          encodeGray(
+            passName(brBase, 2, bottomRightCorner?.pass2Label),
+            bottomRightCorner?.pass2,
+          );
+          encodeGray(
+            passName(brBase, 3, bottomRightCorner?.pass3Label),
+            bottomRightCorner?.pass3,
+          );
+          final stripBase =
+              includePassLabels ? 'bottomStrip' : 'bottom_strip';
+          encodeGray('${stripBase}_raw', roiTriPass?.rawGray);
+          encodeGray('${stripBase}_clahe', roiTriPass?.clahe);
+          encodeGray('${stripBase}_inverted', roiTriPass?.inverted);
         } else {
-          encodeGray('slab_label_raw.png', roiTriPass?.rawGray);
-          encodeGray('slab_label_clahe.png', roiTriPass?.clahe);
-          encodeGray('slab_label_inverted.png', roiTriPass?.inverted);
+          final slabBase = includePassLabels ? 'slabLabel' : 'slab_label';
+          encodeGray('${slabBase}_raw', roiTriPass?.rawGray);
+          encodeGray('${slabBase}_clahe', roiTriPass?.clahe);
+          encodeGray('${slabBase}_inverted', roiTriPass?.inverted);
         }
 
         return out;
@@ -341,6 +582,41 @@ class FramePreprocessor {
     }
     return null;
   }
+
+  /// Reconstructs a [CapturedPhotoInput] from a saved `<prefix>_original_raw.jpg`
+  /// path and the decoded `<prefix>_capture_meta.json` map for offline replay.
+  static CapturedPhotoInput buildInputFromCaptureMeta({
+    required String rawJpegPath,
+    required Map<String, Object?> meta,
+    String? outputDirectoryPath,
+    bool forcePaddleForBottom = false,
+  }) {
+    final modeName = meta['mode'] as String? ?? 'raw';
+    final mode = modeName == ScanMode.graded.name
+        ? ScanMode.graded
+        : ScanMode.raw;
+    final previewAspectRatio =
+        (meta['previewAspectRatio'] as num?)?.toDouble() ?? (390.0 / 844.0);
+    final sensorOrientation =
+        (meta['sensorOrientation'] as num?)?.toInt() ?? 90;
+    final guideMap = meta['guideRect'] as Map<String, Object?>? ?? const {};
+    final normMap =
+        guideMap['normalized'] as Map<String, Object?>? ?? const {};
+    return CapturedPhotoInput(
+      photoPath: rawJpegPath,
+      outputDirectoryPath: outputDirectoryPath,
+      previewAspectRatio: previewAspectRatio,
+      normalizedGuide: NormalizedRect(
+        left: (normMap['left'] as num?)?.toDouble() ?? 0.11,
+        top: (normMap['top'] as num?)?.toDouble() ?? 0.17,
+        width: (normMap['width'] as num?)?.toDouble() ?? 0.78,
+        height: (normMap['height'] as num?)?.toDouble() ?? 0.50,
+      ),
+      mode: mode,
+      sensorOrientation: sensorOrientation,
+      forcePaddleForBottom: forcePaddleForBottom,
+    );
+  }
 }
 
 PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
@@ -372,13 +648,14 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
         ? (fallbackRotated = _rotateToUpright(decoded, input.sensorOrientation))
         : decoded;
 
-    final (detectedCard, cardAutoCropped) = _detectCardBoundaryOrFallback(
+    final cropOutcome = _detectCardBoundaryOrFallback(
       upright: upright,
       previewAspectRatio: input.previewAspectRatio,
       guide: input.normalizedGuide,
       mode: input.mode,
     );
-    cardMat = detectedCard;
+    final cardAutoCropped = cropOutcome.autoCropped;
+    cardMat = cropOutcome.cardMat;
 
     grayCard = cv.cvtColor(cardMat, cv.COLOR_BGR2GRAY);
     lap = cv.laplacian(grayCard, cv.MatType.CV_64F);
@@ -416,6 +693,21 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
         try {
           final slabBarcodePayload = _matToPayload(normalizedSlab);
           final slabTriPass = _buildTriPassFromNormalizedGray(normalizedSlab);
+          final debugGeometry = PreprocessDebugGeometry(
+            rawFrameWidth: upright.cols,
+            rawFrameHeight: upright.rows,
+            guideRect: cropOutcome.guideRect,
+            searchRect: cropOutcome.searchRect,
+            fallbackRect: cropOutcome.fallbackRect,
+            cardWidth: grayCard.cols,
+            cardHeight: grayCard.rows,
+            roiRectsInCard: Map<String, PixelRect>.unmodifiable({
+              'slabLabel': _cvToPixelRect(activeRoiRect),
+              'slabLeft': _cvToPixelRect(slabLeftRect),
+              'slabRight': _cvToPixelRect(slabRightRect),
+            }),
+            warpQuadInSearch: cropOutcome.warpQuadInSearch,
+          );
           return PreprocessedPhotoResult(
             sharpnessScore: sharpnessScore,
             glareRatio: glareRatio,
@@ -426,6 +718,17 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
             localGlareRatio: localGlareRatio,
             glareZone: glareZone,
             zoneGlareRatios: zoneGlareRatios,
+            autoCropStrategy: cropOutcome.strategy,
+            autoCropFallbackReason: cropOutcome.fallbackReason,
+            autoCropAreaFraction: cropOutcome.areaFraction,
+            autoCropAspectRatio: cropOutcome.aspectRatio,
+            warpMinEdgeRatio: cropOutcome.warpMinEdgeRatio,
+            warpMinCornerAngleDeg: cropOutcome.warpMinCornerAngleDeg,
+            warpMaxCornerAngleDeg: cropOutcome.warpMaxCornerAngleDeg,
+            roiMeanLuma: slabTriPass.meanLuminance,
+            roiIsDark:
+                slabTriPass.meanLuminance < kDarkRoiMeanLuminanceThreshold,
+            debugGeometry: debugGeometry,
             croppedCardJpegPath: croppedCardJpegPath,
             slabBarcodePayload: slabBarcodePayload,
             slabLabelTriPass: slabTriPass,
@@ -476,6 +779,22 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
       final normalizedBottom = _normalizeRoiMat(bottomCrop);
       try {
         final bottomTriPass = _buildTriPassFromNormalizedGray(normalizedBottom);
+        final debugGeometry = PreprocessDebugGeometry(
+          rawFrameWidth: upright.cols,
+          rawFrameHeight: upright.rows,
+          guideRect: cropOutcome.guideRect,
+          searchRect: cropOutcome.searchRect,
+          fallbackRect: cropOutcome.fallbackRect,
+          cardWidth: grayCard.cols,
+          cardHeight: grayCard.rows,
+          roiRectsInCard: Map<String, PixelRect>.unmodifiable({
+            'topStrip': _cvToPixelRect(topRect),
+            'bottomLeft': _cvToPixelRect(blRect),
+            'bottomRight': _cvToPixelRect(brRect),
+            'bottomStrip': _cvToPixelRect(activeRoiRect),
+          }),
+          warpQuadInSearch: cropOutcome.warpQuadInSearch,
+        );
         return PreprocessedPhotoResult(
           sharpnessScore: sharpnessScore,
           glareRatio: glareRatio,
@@ -486,6 +805,21 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
           localGlareRatio: localGlareRatio,
           glareZone: glareZone,
           zoneGlareRatios: zoneGlareRatios,
+          autoCropStrategy: cropOutcome.strategy,
+          autoCropFallbackReason: cropOutcome.fallbackReason,
+          autoCropAreaFraction: cropOutcome.areaFraction,
+          autoCropAspectRatio: cropOutcome.aspectRatio,
+          warpMinEdgeRatio: cropOutcome.warpMinEdgeRatio,
+          warpMinCornerAngleDeg: cropOutcome.warpMinCornerAngleDeg,
+          warpMaxCornerAngleDeg: cropOutcome.warpMaxCornerAngleDeg,
+          blMeanLuma: bottomLeftCorner.meanLuminance,
+          brMeanLuma: bottomRightCorner.meanLuminance,
+          roiMeanLuma: bottomTriPass.meanLuminance,
+          blIsDark: bottomLeftCorner.isDark,
+          brIsDark: bottomRightCorner.isDark,
+          roiIsDark:
+              bottomTriPass.meanLuminance < kDarkRoiMeanLuminanceThreshold,
+          debugGeometry: debugGeometry,
           croppedCardJpegPath: croppedCardJpegPath,
           topStrip: topPayload,
           bottomLeftCorner: bottomLeftCorner,
@@ -515,12 +849,51 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
   }
 }
 
-(cv.Mat, bool) _detectCardBoundaryOrFallback({
+class _AutoCropOutcome {
+  const _AutoCropOutcome({
+    required this.cardMat,
+    required this.autoCropped,
+    required this.strategy,
+    required this.fallbackReason,
+    required this.guideRect,
+    required this.searchRect,
+    required this.fallbackRect,
+    this.areaFraction,
+    this.aspectRatio,
+    this.warpMinEdgeRatio,
+    this.warpMinCornerAngleDeg,
+    this.warpMaxCornerAngleDeg,
+    this.warpQuadInSearch,
+  });
+
+  final cv.Mat cardMat;
+  final bool autoCropped;
+  final String strategy;
+  final String fallbackReason;
+  final PixelRect guideRect;
+  final PixelRect searchRect;
+  final PixelRect fallbackRect;
+  final double? areaFraction;
+  final double? aspectRatio;
+  final double? warpMinEdgeRatio;
+  final double? warpMinCornerAngleDeg;
+  final double? warpMaxCornerAngleDeg;
+  final List<List<double>>? warpQuadInSearch;
+}
+
+_AutoCropOutcome _detectCardBoundaryOrFallback({
   required cv.Mat upright,
   required double previewAspectRatio,
   required NormalizedRect guide,
   required ScanMode mode,
 }) {
+  final guideRect = FramePreprocessor.computePreviewToFrameCropRect(
+    frameWidth: upright.cols,
+    frameHeight: upright.rows,
+    previewAspectRatio: previewAspectRatio,
+    guide: guide,
+    paddingNormalized: 0.0,
+  );
   final searchRect = FramePreprocessor.computePreviewToFrameCropRect(
     frameWidth: upright.cols,
     frameHeight: upright.rows,
@@ -535,6 +908,9 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
     guide: guide,
     paddingNormalized: kCardCropPaddingNormalized,
   );
+  final guidePixelRect = _cvToPixelRect(guideRect);
+  final searchPixelRect = _cvToPixelRect(searchRect);
+  final fallbackPixelRect = _cvToPixelRect(fallbackRect);
 
   final searchMat = upright.region(searchRect);
   cv.Mat? small;
@@ -577,11 +953,32 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
     List<cv.Point2f>? bestOrderedQuad;
     int bestOutW = 0;
     int bestOutH = 0;
+    double? bestMinEdgeRatio;
+    double? bestMinAngle;
+    double? bestMaxAngle;
+
+    double largestRejectedArea = -1;
+    String fallbackReason = contours.isEmpty ? 'no_contours' : 'area_too_small';
+    double? largestRejectedAreaFraction;
+    double? largestRejectedAspect;
+
+    void recordRejection(double area, String reason, {double? aspect}) {
+      if (area > largestRejectedArea) {
+        largestRejectedArea = area;
+        fallbackReason = reason;
+        largestRejectedAreaFraction = searchArea > 0 ? area / searchArea : null;
+        largestRejectedAspect = aspect;
+      }
+    }
 
     for (var i = 0; i < contours.length; i++) {
       final contour = contours[i];
       final area = cv.contourArea(contour);
-      if (area < minArea || area <= bestArea) {
+      if (area < minArea) {
+        recordRejection(area, 'area_too_small');
+        continue;
+      }
+      if (area <= bestArea) {
         continue;
       }
 
@@ -614,11 +1011,13 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
       }
 
       if (rawPts == null || rawPts.length != 4) {
+        recordRejection(area, 'quad_rejected');
         continue;
       }
 
       final ordered = _orderQuadCorners(rawPts);
       if (ordered == null) {
+        recordRejection(area, 'quad_rejected');
         continue;
       }
 
@@ -631,18 +1030,27 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
       final detectedH = math.max(leftH, rightH);
 
       if (detectedW < 80 || detectedH < 100) {
+        recordRejection(area, 'min_size');
         continue;
       }
 
       final aspect = detectedW / detectedH;
       if (aspect < minAspect || aspect > maxAspect) {
+        recordRejection(area, 'aspect_out_of_range', aspect: aspect);
         continue;
       }
+
+      final wRatio = math.min(topW, bottomW) / math.max(1e-6, detectedW);
+      final hRatio = math.min(leftH, rightH) / math.max(1e-6, detectedH);
+      final (minAngle, maxAngle) = _computeCornerAnglesDeg([tl, tr, br, bl]);
 
       bestArea = area;
       bestOrderedQuad = [tl, tr, br, bl];
       bestOutW = detectedW.round().clamp(32, searchMat.cols);
       bestOutH = detectedH.round().clamp(32, searchMat.rows);
+      bestMinEdgeRatio = math.min(wRatio, hRatio);
+      bestMinAngle = minAngle;
+      bestMaxAngle = maxAngle;
     }
 
     if (bestOrderedQuad != null) {
@@ -663,7 +1071,23 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
           flags: cv.INTER_LINEAR,
           borderMode: cv.BORDER_REPLICATE,
         );
-        return (warped, true);
+        return _AutoCropOutcome(
+          cardMat: warped,
+          autoCropped: true,
+          strategy: 'canny',
+          fallbackReason: 'none',
+          guideRect: guidePixelRect,
+          searchRect: searchPixelRect,
+          fallbackRect: fallbackPixelRect,
+          areaFraction: searchArea > 0 ? bestArea / searchArea : null,
+          aspectRatio: bestOutH > 0 ? bestOutW / bestOutH : null,
+          warpMinEdgeRatio: bestMinEdgeRatio,
+          warpMinCornerAngleDeg: bestMinAngle,
+          warpMaxCornerAngleDeg: bestMaxAngle,
+          warpQuadInSearch: [
+            for (final pt in bestOrderedQuad) [pt.x, pt.y],
+          ],
+        );
       } finally {
         transform?.dispose();
         dstVec.dispose();
@@ -671,7 +1095,17 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
       }
     }
 
-    return (upright.region(fallbackRect), false);
+    return _AutoCropOutcome(
+      cardMat: upright.region(fallbackRect),
+      autoCropped: false,
+      strategy: 'fallback',
+      fallbackReason: fallbackReason,
+      guideRect: guidePixelRect,
+      searchRect: searchPixelRect,
+      fallbackRect: fallbackPixelRect,
+      areaFraction: largestRejectedAreaFraction,
+      aspectRatio: largestRejectedAspect,
+    );
   } finally {
     hierarchy?.dispose();
     contours?.dispose();
@@ -1082,4 +1516,66 @@ cv.Rect _percentRect(
   final right = (src.cols * rightPct).round().clamp(x + 2, src.cols);
   final bottom = (src.rows * bottomPct).round().clamp(y + 2, src.rows);
   return cv.Rect(x, y, right - x, bottom - y);
+}
+
+PixelRect _cvToPixelRect(cv.Rect rect) => PixelRect(
+  x: rect.x,
+  y: rect.y,
+  width: rect.width,
+  height: rect.height,
+);
+
+cv.Rect _pixelToCvRect(PixelRect rect) => cv.Rect(
+  rect.x,
+  rect.y,
+  rect.width,
+  rect.height,
+);
+
+void _drawLabeledRect(
+  cv.Mat img,
+  cv.Rect rect,
+  String label,
+  cv.Scalar color,
+) {
+  cv.rectangle(img, rect, color, thickness: 2);
+  final labelX = rect.x.clamp(2, math.max(2, img.cols - 80)).toInt();
+  final labelY = rect.y > 22
+      ? rect.y - 6
+      : (rect.y + 18).clamp(14, math.max(14, img.rows - 4)).toInt();
+  cv.putText(
+    img,
+    label,
+    cv.Point(labelX, labelY),
+    cv.FONT_HERSHEY_SIMPLEX,
+    0.55,
+    color,
+    thickness: 2,
+  );
+}
+
+(double minAngleDeg, double maxAngleDeg) _computeCornerAnglesDeg(
+  List<cv.Point2f> quad,
+) {
+  var minDeg = 180.0;
+  var maxDeg = 0.0;
+  for (var i = 0; i < 4; i++) {
+    final prev = quad[(i + 3) % 4];
+    final curr = quad[i];
+    final next = quad[(i + 1) % 4];
+    final v1x = prev.x - curr.x;
+    final v1y = prev.y - curr.y;
+    final v2x = next.x - curr.x;
+    final v2y = next.y - curr.y;
+    final len1 = math.sqrt(v1x * v1x + v1y * v1y);
+    final len2 = math.sqrt(v2x * v2x + v2y * v2y);
+    if (len1 < 1e-6 || len2 < 1e-6) {
+      return (0.0, 180.0);
+    }
+    final cosTheta = ((v1x * v2x + v1y * v2y) / (len1 * len2)).clamp(-1.0, 1.0);
+    final deg = math.acos(cosTheta) * 180.0 / math.pi;
+    if (deg < minDeg) minDeg = deg;
+    if (deg > maxDeg) maxDeg = deg;
+  }
+  return (minDeg, maxDeg);
 }

@@ -13,6 +13,10 @@ class CaptureDebugSource {
   const CaptureDebugSource({
     required this.mode,
     required this.croppedCard,
+    this.capturedAt,
+    this.debugGeometry,
+    this.previewAspectRatio,
+    this.sensorOrientation = 90,
     this.topStrip,
     this.bottomLeftCorner,
     this.bottomRightCorner,
@@ -21,6 +25,10 @@ class CaptureDebugSource {
 
   final ScanMode mode;
   final CroppedCardSnapshot croppedCard;
+  final DateTime? capturedAt;
+  final PreprocessDebugGeometry? debugGeometry;
+  final double? previewAspectRatio;
+  final int sensorOrientation;
   final VisionImagePayload? topStrip;
   final CornerTriPassPayload? bottomLeftCorner;
   final CornerTriPassPayload? bottomRightCorner;
@@ -81,6 +89,7 @@ class CardScanPipeline {
     if (input.mode == ScanMode.graded) {
       return _processGradedCapture(
         preprocessed: preprocessed,
+        input: input,
         prepMs: prepMs,
         ocrPhaseWatch: ocrPhaseWatch,
         blurRetryCount: blurRetryCount,
@@ -90,6 +99,7 @@ class CardScanPipeline {
     }
     return _processRawCapture(
       preprocessed: preprocessed,
+      input: input,
       prepMs: prepMs,
       ocrPhaseWatch: ocrPhaseWatch,
       blurRetryCount: blurRetryCount,
@@ -100,6 +110,7 @@ class CardScanPipeline {
 
   Future<CapturePipelineOutcome> _processRawCapture({
     required PreprocessedPhotoResult preprocessed,
+    required CapturedPhotoInput input,
     required int prepMs,
     required Stopwatch ocrPhaseWatch,
     required int blurRetryCount,
@@ -113,6 +124,10 @@ class CardScanPipeline {
 
     final ocrWatch = Stopwatch()..start();
     var ocrPasses = 2;
+    final passSequence = <String>[
+      'topStrip',
+      'bottomLeft(${blCorner.pass1Label})',
+    ];
 
     // Step 1: Run topStrip + bottomLeft Pass 1 concurrently.
     final initialResults = await Future.wait([
@@ -133,6 +148,7 @@ class CardScanPipeline {
 
     CollectorNumberMatch? numberMatch;
     String? numberSource;
+    String? collectorNumberPass;
     String? setCode;
     String? setCodeSource;
     String? regMark;
@@ -157,6 +173,7 @@ class CardScanPipeline {
       if (numberMatch == null && candidateNumber != null) {
         numberMatch = candidateNumber;
         numberSource = sourceTag;
+        collectorNumberPass = roiKey;
         if (candidateNumber.setCodeHint != null) {
           setCode = candidateNumber.setCodeHint;
           setCodeSource = sourceTag;
@@ -194,6 +211,7 @@ class CardScanPipeline {
       for (final (roiKey, label, img) in cornerQueue) {
         activePass = roiKey;
         ocrPasses += 1;
+        passSequence.add(roiKey);
         final blocks = await _visionEngine.recognizeText(img);
         absorbBottomPass(roiKey: roiKey, passLabel: label, blocks: blocks);
         if (numberMatch != null) {
@@ -218,6 +236,7 @@ class CardScanPipeline {
       for (final (roiKey, label, img) in fallbackWide) {
         activePass = roiKey;
         ocrPasses += 1;
+        passSequence.add(roiKey);
         final blocks = await _visionEngine.recognizeText(img);
         absorbBottomPass(roiKey: roiKey, passLabel: label, blocks: blocks);
         if (numberMatch != null) {
@@ -252,9 +271,11 @@ class CardScanPipeline {
 
         for (final (label, payload) in candidates) {
           ocrPasses += 1;
+          final paddlePassKey = 'paddle_$cornerName($label)';
+          passSequence.add(paddlePassKey);
           final blocks = await paddleEngine.recognizeText(payload);
           final joined = blocks.map((b) => b.text).join(' ').trim();
-          roiTexts['paddle_$cornerName($label)'] =
+          roiTexts[paddlePassKey] =
               blocks.map((b) => b.text).join(' | ');
           for (final b in blocks) {
             rawLines.add(b.text);
@@ -268,7 +289,8 @@ class CardScanPipeline {
             if (numberMatch == null || forcePaddleForBottom) {
               numberMatch = candidateNumber;
               numberSource = paddleSourceTag;
-              activePass = 'paddle_$cornerName($label)';
+              activePass = paddlePassKey;
+              collectorNumberPass = paddlePassKey;
             }
             if (candidateNumber.setCodeHint != null &&
                 (setCode == null || forcePaddleForBottom)) {
@@ -376,6 +398,10 @@ class CardScanPipeline {
       debugSource: CaptureDebugSource(
         mode: ScanMode.raw,
         croppedCard: preprocessed.croppedCard,
+        capturedAt: DateTime.now(),
+        debugGeometry: preprocessed.debugGeometry,
+        previewAspectRatio: input.previewAspectRatio,
+        sensorOrientation: input.sensorOrientation,
         topStrip: topPayload,
         bottomLeftCorner: blCorner,
         bottomRightCorner: brCorner,
@@ -390,6 +416,21 @@ class CardScanPipeline {
         isBlurry: preprocessed.isBlurry,
         hasGlare: preprocessed.hasGlare,
         cardAutoCropped: preprocessed.cardAutoCropped,
+        autoCropStrategy: preprocessed.autoCropStrategy,
+        autoCropFallbackReason: preprocessed.autoCropFallbackReason,
+        autoCropAreaFraction: preprocessed.autoCropAreaFraction,
+        autoCropAspectRatio: preprocessed.autoCropAspectRatio,
+        warpMinEdgeRatio: preprocessed.warpMinEdgeRatio,
+        warpMinCornerAngleDeg: preprocessed.warpMinCornerAngleDeg,
+        warpMaxCornerAngleDeg: preprocessed.warpMaxCornerAngleDeg,
+        blMeanLuma: preprocessed.blMeanLuma,
+        brMeanLuma: preprocessed.brMeanLuma,
+        roiMeanLuma: preprocessed.roiMeanLuma,
+        blIsDark: preprocessed.blIsDark,
+        brIsDark: preprocessed.brIsDark,
+        roiIsDark: preprocessed.roiIsDark,
+        ocrPassSequence: List<String>.unmodifiable(passSequence),
+        collectorNumberPass: collectorNumberPass,
         activeBottomPass: activePass,
         parsedName: topData.cardName,
         parsedNumber: numberMatch?.formatted,
@@ -409,6 +450,7 @@ class CardScanPipeline {
 
   Future<CapturePipelineOutcome> _processGradedCapture({
     required PreprocessedPhotoResult preprocessed,
+    required CapturedPhotoInput input,
     required int prepMs,
     required Stopwatch ocrPhaseWatch,
     required int blurRetryCount,
@@ -418,6 +460,10 @@ class CardScanPipeline {
     final triPass = preprocessed.slabLabelTriPass!;
     final ocrWatch = Stopwatch()..start();
     var ocrPasses = 2;
+    final passSequence = <String>[
+      'slabBarcode',
+      'slabLabel(raw)',
+    ];
 
     final initialResults = await Future.wait<Object>([
       _visionEngine.detectBarcodes(preprocessed.slabBarcodePayload!),
@@ -441,6 +487,8 @@ class CardScanPipeline {
     );
     var bestSource = 'ocr_raw';
     var activePass = 'raw';
+    var collectorNumberPass =
+        bestSlabData.collectorNumber != null ? 'slabLabel(raw)' : null;
 
     if (!_isGradedComplete(bestSlabData)) {
       final remainingPasses =
@@ -453,9 +501,10 @@ class CardScanPipeline {
       for (final (passName, sourceTag, payload) in remainingPasses) {
         activePass = passName;
         ocrPasses += 1;
+        final passKey = 'slabLabel($passName)';
+        passSequence.add(passKey);
         final blocks = await _visionEngine.recognizeText(payload);
-        roiTexts['slabLabel($passName)'] =
-            blocks.map((b) => b.text).join(' | ');
+        roiTexts[passKey] = blocks.map((b) => b.text).join(' | ');
         for (final b in blocks) {
           rawLines.add(b.text);
         }
@@ -467,6 +516,9 @@ class CardScanPipeline {
         if (_slabCompleteness(parsed) > _slabCompleteness(bestSlabData)) {
           bestSlabData = parsed;
           bestSource = sourceTag;
+          if (parsed.collectorNumber != null) {
+            collectorNumberPass = passKey;
+          }
         }
         if (_isGradedComplete(bestSlabData)) {
           break;
@@ -501,6 +553,7 @@ class CardScanPipeline {
     if (paddleEngine != null && (missingGradedFields || forcePaddleForBottom)) {
       final paddleWatch = Stopwatch()..start();
       ocrPasses += 1;
+      passSequence.add('slabLabel(paddle_raw)');
       final paddleRawBlocks = await paddleEngine.recognizeText(triPass.rawGray);
       roiTexts['slabLabel(paddle_raw)'] =
           paddleRawBlocks.map((b) => b.text).join(' | ');
@@ -513,6 +566,7 @@ class CardScanPipeline {
         barcodeValue: primaryBarcode,
       );
       var paddlePass = 'paddle_raw';
+      var paddlePassKey = 'slabLabel(paddle_raw)';
 
       final paddleMissing = paddleData.grader == null ||
           paddleData.grade == null ||
@@ -520,6 +574,7 @@ class CardScanPipeline {
       if (paddleMissing &&
           triPass.meanLuminance < kDarkRoiMeanLuminanceThreshold) {
         ocrPasses += 1;
+        passSequence.add('slabLabel(paddle_inv)');
         final paddleInvBlocks =
             await paddleEngine.recognizeText(triPass.inverted);
         roiTexts['slabLabel(paddle_inv)'] =
@@ -534,6 +589,7 @@ class CardScanPipeline {
         if (_slabCompleteness(invData) > _slabCompleteness(paddleData)) {
           paddleData = invData;
           paddlePass = 'paddle_inverted';
+          paddlePassKey = 'slabLabel(paddle_inv)';
         }
       }
 
@@ -559,6 +615,7 @@ class CardScanPipeline {
       if (shouldAdopt(paddleData.collectorNumber, collectorNumber)) {
         collectorNumber = paddleData.collectorNumber;
         collectorNumberSource = paddleSourceTag;
+        collectorNumberPass = paddlePassKey;
         setCodeSource = paddleData.collectorNumber?.setCodeHint != null
             ? paddleSourceTag
             : null;
@@ -650,6 +707,10 @@ class CardScanPipeline {
       debugSource: CaptureDebugSource(
         mode: ScanMode.graded,
         croppedCard: preprocessed.croppedCard,
+        capturedAt: DateTime.now(),
+        debugGeometry: preprocessed.debugGeometry,
+        previewAspectRatio: input.previewAspectRatio,
+        sensorOrientation: input.sensorOrientation,
         roiTriPass: triPass,
       ),
       debugMetrics: ScannerDebugMetrics(
@@ -661,6 +722,17 @@ class CardScanPipeline {
         isBlurry: preprocessed.isBlurry,
         hasGlare: preprocessed.hasGlare,
         cardAutoCropped: preprocessed.cardAutoCropped,
+        autoCropStrategy: preprocessed.autoCropStrategy,
+        autoCropFallbackReason: preprocessed.autoCropFallbackReason,
+        autoCropAreaFraction: preprocessed.autoCropAreaFraction,
+        autoCropAspectRatio: preprocessed.autoCropAspectRatio,
+        warpMinEdgeRatio: preprocessed.warpMinEdgeRatio,
+        warpMinCornerAngleDeg: preprocessed.warpMinCornerAngleDeg,
+        warpMaxCornerAngleDeg: preprocessed.warpMaxCornerAngleDeg,
+        roiMeanLuma: preprocessed.roiMeanLuma,
+        roiIsDark: preprocessed.roiIsDark,
+        ocrPassSequence: List<String>.unmodifiable(passSequence),
+        collectorNumberPass: collectorNumberPass,
         activeBottomPass: activePass,
         parsedName: cardName,
         parsedNumber: collectorNumber?.formatted,

@@ -745,6 +745,8 @@ void main() {
       await rawPhotoFile.writeAsBytes(_buildSyntheticJpeg());
 
       var hapticCount = 0;
+      List<String>? sharedPaths;
+      String? sharedSubject;
       final cubit = ScannerCubit(
         pipeline: CardScanPipeline(
           preprocessor: const FramePreprocessor(),
@@ -773,6 +775,10 @@ void main() {
         ),
         hapticFeedback: () async => hapticCount++,
         tempDirectoryProvider: () async => tempRoot,
+        debugFileSharer: (paths, {subject, text}) async {
+          sharedPaths = paths;
+          sharedSubject = subject;
+        },
       );
       addTearDown(cubit.close);
 
@@ -795,16 +801,47 @@ void main() {
       await cubit.saveDebugRois();
       expect(cubit.state.savedDebugRoisPath, isNotNull);
       final savedDir = Directory(cubit.state.savedDebugRoisPath!);
-      expect(await File('${savedDir.path}/cropped_card.png').exists(), isTrue);
-      expect(await File('${savedDir.path}/top_strip.png').exists(), isTrue);
+      final savedNames = savedDir
+          .listSync()
+          .whereType<File>()
+          .map((f) => f.uri.pathSegments.last)
+          .toList()
+        ..sort();
       expect(
-        await File('${savedDir.path}/bottom_left_pass1.png').exists(),
+        savedNames.every(
+          (name) => RegExp(r'^\d{8}_\d{4}_.+\.(png|jpg|json)$').hasMatch(name),
+        ),
+        isTrue,
+      );
+      expect(savedNames.any((n) => n.endsWith('_cropped_card.png')), isTrue);
+      expect(savedNames.any((n) => n.endsWith('_topStrip.png')), isTrue);
+      expect(
+        savedNames.any((n) => n.endsWith('_bottomLeft_pass1_inverted.png')),
         isTrue,
       );
       expect(
-        await File('${savedDir.path}/bottom_left_pass2.png').exists(),
+        savedNames.any((n) => n.endsWith('_bottomLeft_pass2_hollow_erode.png')),
         isTrue,
       );
+
+      await cubit.shareDebugRois();
+      expect(sharedPaths, isNotNull);
+      expect(sharedPaths!.length, savedNames.length);
+      expect(sharedSubject, contains('Grail OCR Debug ROIs'));
+
+      // Direct share without prior saveDebugRois() saves first and shares.
+      sharedPaths = null;
+      cubit.retakeCapture();
+      await rawPhotoFile.writeAsBytes(_buildSyntheticJpeg());
+      await cubit.captureAndExtract(
+        photoPath: rawPhotoFile.path,
+        viewportSize: const Size(390, 844),
+      );
+      expect(cubit.state.savedDebugRoisPath, isNull);
+      await cubit.shareDebugRois();
+      expect(cubit.state.savedDebugRoisPath, isNotNull);
+      expect(sharedPaths, isNotNull);
+      expect(sharedPaths!.length, savedNames.length);
 
       cubit.retakeCapture();
       expect(cubit.state.capturedData, isNull);

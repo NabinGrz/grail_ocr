@@ -151,6 +151,7 @@ void main() {
     tester,
   ) async {
     var saveTapped = false;
+    var shareTapped = false;
 
     await tester.pumpWidget(
       MaterialApp(
@@ -175,6 +176,7 @@ void main() {
             hasDebugSnapshots: true,
             savedDebugRoisPath: '/tmp/grail_debug_rois_1',
             onSaveDebugRois: () => saveTapped = true,
+            onShareDebugRois: () => shareTapped = true,
           ),
         ),
       ),
@@ -200,10 +202,14 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Save Debug ROIs'), findsOneWidget);
+    expect(find.text('Share'), findsOneWidget);
     expect(find.textContaining('/tmp/grail_debug_rois_1'), findsOneWidget);
 
     await tester.tap(find.text('Save Debug ROIs'));
     expect(saveTapped, isTrue);
+
+    await tester.tap(find.text('Share'));
+    expect(shareTapped, isTrue);
   });
 
   testWidgets('Capture button transitions through Extracting state to MatchConfirmationSheet', (
@@ -458,6 +464,55 @@ void main() {
     expect(
       find.textContaining(
         'Glare detected - tilt the card slightly to avoid reflections',
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('DebugMetricsOverlay renders 2A Crop, Luma, and Passes lines', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DebugMetricsOverlay(
+            metrics: const ScannerDebugMetrics(
+              sharpnessScore: 259.6,
+              glareRatio: 0.0,
+              cardAutoCropped: false,
+              autoCropStrategy: 'fallback',
+              autoCropFallbackReason: 'area_too_small',
+              autoCropAreaFraction: 0.24,
+              blMeanLuma: 104.2,
+              blIsDark: true,
+              brMeanLuma: 158.7,
+              brIsDark: false,
+              roiMeanLuma: 132.0,
+              roiIsDark: false,
+              ocrPassSequence: [
+                'topStrip',
+                'bottomLeft(inverted)',
+                'bottomRight(inverted)',
+              ],
+              collectorNumberPass: 'bottomRight(inverted)',
+            ),
+            onSaveDebugRois: () {},
+          ),
+        ),
+      ),
+    );
+
+    expect(
+      find.text('Crop: FALLBACK(area_too_small) | area=0.24'),
+      findsOneWidget,
+    );
+    expect(
+      find.text('Luma(thr=115/90): BL=104(DARK) BR=159(LIGHT) Strip=132(LIGHT)'),
+      findsOneWidget,
+    );
+    expect(
+      find.text(
+        'Passes(3): topStrip; bottomLeft(inverted); bottomRight(inverted) | #=bottomRight(inverted)',
       ),
       findsOneWidget,
     );

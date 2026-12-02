@@ -386,7 +386,34 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.black,
-      body: BlocBuilder<ScannerCubit, ScannerState>(
+      body: BlocListener<ScannerCubit, ScannerState>(
+        listenWhen: (previous, current) =>
+            current.savedDebugRoisPath != null &&
+            current.savedDebugRoisPath != previous.savedDebugRoisPath,
+        listener: (context, state) {
+          final savedPath = state.savedDebugRoisPath;
+          if (savedPath == null) {
+            return;
+          }
+          final cubit = context.read<ScannerCubit>();
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              SnackBar(
+                behavior: SnackBarBehavior.floating,
+                duration: const Duration(seconds: 6),
+                content: Text(
+                  'Saved Debug ROIs:\n$savedPath',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                action: SnackBarAction(
+                  label: 'Share',
+                  onPressed: cubit.shareDebugRois,
+                ),
+              ),
+            );
+        },
+        child: BlocBuilder<ScannerCubit, ScannerState>(
         builder: (context, state) {
           final cubit = context.read<ScannerCubit>();
           final controller = _controller;
@@ -532,6 +559,7 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
                               savedDebugRoisPath: state.savedDebugRoisPath,
                               forcePaddleForBottom: state.forcePaddleForBottom,
                               onSaveDebugRois: cubit.saveDebugRois,
+                              onShareDebugRois: cubit.shareDebugRois,
                               onToggleForcePaddle:
                                   cubit.toggleForcePaddleForBottom,
                             ),
@@ -574,6 +602,7 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
             },
           );
         },
+      ),
       ),
     );
   }
