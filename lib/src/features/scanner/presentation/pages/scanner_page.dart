@@ -9,6 +9,7 @@ import '../../domain/entities/scanner_failure.dart';
 import '../../domain/entities/scanner_guide_geometry.dart';
 import '../bloc/scanner_cubit.dart';
 import '../bloc/scanner_state.dart';
+import '../camera/camera_capture_session.dart';
 import '../widgets/debug_metrics_overlay.dart';
 import '../widgets/match_confirmation_sheet.dart';
 import '../widgets/viewfinder_overlay.dart';
@@ -23,7 +24,12 @@ class ScannerPage extends StatefulWidget {
 class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
   CameraController? _controller;
   bool _isInitializingCamera = false;
+  bool _isDisposingCamera = false;
+  bool _isPausedOrInactive = false;
   Size _previewViewportSize = const Size(390, 844);
+  Size? _appliedViewportFocusSize;
+  bool _isApplyingViewportFocus = false;
+  DateTime? _lastTapFocusAt;
   Offset? _focusRingOffset;
   Timer? _focusRingTimer;
 
@@ -44,20 +50,29 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) {
+    if (state == AppLifecycleState.resumed) {
+      _isPausedOrInactive = false;
+      final controller = _controller;
+      if (!_isInitializingCamera &&
+          !_isDisposingCamera &&
+          (controller == null || !controller.value.isInitialized)) {
+        unawaited(_initCamera());
+      }
       return;
     }
+
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused) {
-      unawaited(_disposeCamera());
-    } else if (state == AppLifecycleState.resumed) {
-      unawaited(_initCamera());
+      _isPausedOrInactive = true;
+      final controller = _controller;
+      if (controller != null && controller.value.isInitialized) {
+        unawaited(_disposeCamera());
+      }
     }
   }
 
   Future<void> _initCamera() async {
-    if (_isInitializingCamera) {
+    if (_isInitializingCamera || _isDisposingCamera || _isPausedOrInactive) {
       return;
     }
     _isInitializingCamera = true;
@@ -65,6 +80,9 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
 
     try {
       final cameras = await availableCameras();
+      if (!mounted || _isPausedOrInactive) {
+        return;
+      }
       if (cameras.isEmpty) {
         cubit.reportFailure(
           const ScannerFailure(
@@ -89,14 +107,26 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
       await controller.initialize();
       await controller.setFlashMode(FlashMode.off);
       await controller.setFocusMode(FocusMode.auto);
-      await controller.setFocusPoint(_computeGuideCenterFocusPoint());
+      try {
+        await controller.setExposureMode(ExposureMode.auto);
+      } catch (_) {
+        // Some camera HALs throw on explicit ExposureMode.auto; continue cleanly.
+      }
+      final initialPoint = _computeGuideCenterFocusPoint();
+      try {
+        await controller.setFocusPoint(initialPoint);
+        await controller.setExposurePoint(initialPoint);
+      } catch (_) {
+        // Point metering may be unsupported on some devices.
+      }
+      _appliedViewportFocusSize = null;
 
       final minEv = await controller.getMinExposureOffset();
       final maxEv = await controller.getMaxExposureOffset();
       final targetEv = (-0.2).clamp(minEv, maxEv).toDouble();
       await controller.setExposureOffset(targetEv);
 
-      if (!mounted) {
+      if (!mounted || _isPausedOrInactive) {
         await controller.dispose();
         return;
       }
@@ -131,14 +161,59 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _disposeCamera() async {
-    final controller = _controller;
-    _controller = null;
-    if (mounted) {
-      context.read<ScannerCubit>().setCameraReady(false);
+  bool _hasRecentTapFocus() {
+    final lastTap = _lastTapFocusAt;
+    if (lastTap == null) {
+      return false;
     }
-    if (controller != null) {
-      await controller.dispose();
+    return DateTime.now().difference(lastTap).inMilliseconds <=
+        kTapFocusValidityMs;
+  }
+
+  Future<void> _applyGuideCenterFocusAndExposure() async {
+    final controller = _controller;
+    if (!mounted ||
+        controller == null ||
+        !controller.value.isInitialized ||
+        _isApplyingViewportFocus ||
+        _hasRecentTapFocus()) {
+      return;
+    }
+    _isApplyingViewportFocus = true;
+    final targetSize = _previewViewportSize;
+    final point = _computeGuideCenterFocusPoint();
+    try {
+      await controller.setFocusPoint(point);
+      await controller.setExposurePoint(point);
+      _appliedViewportFocusSize = targetSize;
+    } catch (_) {
+      // Mark applied to avoid re-running every frame if HAL rejects point metering.
+      _appliedViewportFocusSize = targetSize;
+    } finally {
+      _isApplyingViewportFocus = false;
+    }
+  }
+
+  Future<void> _disposeCamera() async {
+    if (_isDisposingCamera) {
+      return;
+    }
+    _isDisposingCamera = true;
+    try {
+      final controller = _controller;
+      _controller = null;
+      _appliedViewportFocusSize = null;
+      _lastTapFocusAt = null;
+      if (mounted) {
+        final cubit = context.read<ScannerCubit>();
+        cubit.cancelCapture();
+        cubit.setCameraReady(false);
+      }
+      if (controller != null) {
+        await controller.dispose();
+      }
+    } finally {
+      _isDisposingCamera = false;
     }
   }
 
@@ -164,6 +239,7 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
       (details.localPosition.dx / _previewViewportSize.width).clamp(0.0, 1.0),
       (details.localPosition.dy / _previewViewportSize.height).clamp(0.0, 1.0),
     );
+    _lastTapFocusAt = DateTime.now();
 
     setState(() {
       _focusRingOffset = details.localPosition;
@@ -195,17 +271,65 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
       return;
     }
 
+    if (!cubit.beginCapture(
+      status: kEnableAfAeLockOnCapture ? 'Focusing...' : 'Capturing...',
+    )) {
+      return;
+    }
+
+    final captureWatch = Stopwatch()..start();
+    BestFrameSelection? selection;
     try {
-      final photo = await controller.takePicture();
-      if (!mounted) {
+      selection =
+          await CameraCaptureSession.runWithFocusAndExposureLock<BestFrameSelection?>(
+        target: CameraControllerFocusLockTarget(controller),
+        guideCenterPoint: _computeGuideCenterFocusPoint(),
+        lastTapFocusAt: _lastTapFocusAt,
+        onStatusChanged: (status) {
+          if (mounted) {
+            cubit.updateCaptureStatus(status);
+          }
+        },
+        action: (lockResult) async {
+          return cubit.acquireBestFrame(
+            capturePhoto: () async {
+              if (!mounted ||
+                  _controller != controller ||
+                  !controller.value.isInitialized) {
+                return null;
+              }
+              final photo = await controller.takePicture();
+              return photo.path;
+            },
+            viewportSize: _previewViewportSize,
+            sensorOrientation: controller.description.sensorOrientation,
+            captureWatch: captureWatch,
+            focusMs: lockResult.focusDurationMs,
+            afLockApplied: lockResult.afLockApplied,
+            aeLockApplied: lockResult.aeLockApplied,
+          );
+        },
+      );
+
+      if (selection == null || !mounted) {
+        if (selection != null) {
+          cubit.discardBestFrame(selection);
+          selection = null;
+        }
+        cubit.cancelCapture();
         return;
       }
-      await cubit.captureAndExtract(
-        photoPath: photo.path,
-        viewportSize: _previewViewportSize,
-        sensorOrientation: controller.description.sensorOrientation,
-      );
+
+      final readySelection = selection;
+      selection = null;
+      // AF/AE auto modes have already been restored by runWithFocusAndExposureLock
+      // before OCR begins.
+      await cubit.extractBestFrame(readySelection);
     } catch (error) {
+      if (selection != null) {
+        cubit.discardBestFrame(selection);
+      }
+      cubit.cancelCapture();
       if (mounted) {
         cubit.reportFailure(
           ScannerFailure(
@@ -243,12 +367,16 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
 
   Future<void> _onModeChanged(ScanMode mode) async {
     context.read<ScannerCubit>().setMode(mode);
+    _lastTapFocusAt = null;
     final controller = _controller;
     if (controller != null && controller.value.isInitialized) {
+      final point = _computeGuideCenterFocusPoint();
+      _appliedViewportFocusSize = _previewViewportSize;
       try {
-        await controller.setFocusPoint(_computeGuideCenterFocusPoint());
+        await controller.setFocusPoint(point);
+        await controller.setExposurePoint(point);
       } catch (_) {
-        // Focus point re-centering is best-effort on mode toggle.
+        // Focus/exposure point re-centering is best-effort on mode toggle.
       }
     }
   }
@@ -265,6 +393,16 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
           return LayoutBuilder(
             builder: (context, constraints) {
               _previewViewportSize = constraints.biggest;
+              if (controller != null &&
+                  controller.value.isInitialized &&
+                  state.isCameraReady &&
+                  _appliedViewportFocusSize != _previewViewportSize &&
+                  !_isApplyingViewportFocus &&
+                  !_hasRecentTapFocus()) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  unawaited(_applyGuideCenterFocusAndExposure());
+                });
+              }
               return Stack(
                 fit: StackFit.expand,
                 children: [
@@ -411,6 +549,7 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
                           child: _CaptureShutterButton(
                             isEnabled: state.isCameraReady && !state.isCapturing,
                             isCapturing: state.isCapturing,
+                            captureStatus: state.captureStatus,
                             onPressed: _onCapturePressed,
                           ),
                         ),
@@ -444,11 +583,13 @@ class _CaptureShutterButton extends StatelessWidget {
     required this.isEnabled,
     required this.isCapturing,
     required this.onPressed,
+    this.captureStatus,
   });
 
   final bool isEnabled;
   final bool isCapturing;
   final VoidCallback onPressed;
+  final String? captureStatus;
 
   @override
   Widget build(BuildContext context) {
@@ -473,7 +614,7 @@ class _CaptureShutterButton extends StatelessWidget {
             )
           : const Icon(Icons.camera_alt_rounded, size: 22),
       label: Text(
-        isCapturing ? 'Extracting...' : 'Capture',
+        isCapturing ? (captureStatus ?? 'Extracting...') : 'Capture',
         style: const TextStyle(
           fontSize: 15,
           fontWeight: FontWeight.w700,

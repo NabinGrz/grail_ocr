@@ -52,27 +52,48 @@ class CardScanPipeline {
   final OnDeviceVisionEngine _visionEngine;
   final OnDeviceVisionEngine? _paddleVisionEngine;
 
+  Future<PreprocessedPhotoResult> preprocessPhoto(CapturedPhotoInput input) =>
+      _preprocessor.preprocessCapturedPhoto(input);
+
   Future<CapturePipelineOutcome> processCapturedPhoto(
     CapturedPhotoInput input,
   ) async {
-    final totalWatch = Stopwatch()..start();
     final prepWatch = Stopwatch()..start();
-    final preprocessed = await _preprocessor.preprocessCapturedPhoto(input);
+    final preprocessed = await preprocessPhoto(input);
     prepWatch.stop();
-    final prepMs = prepWatch.elapsedMilliseconds;
+
+    return processPreprocessedPhoto(
+      preprocessed: preprocessed,
+      input: input,
+      prepMs: prepWatch.elapsedMilliseconds,
+    );
+  }
+
+  Future<CapturePipelineOutcome> processPreprocessedPhoto({
+    required PreprocessedPhotoResult preprocessed,
+    required CapturedPhotoInput input,
+    required int prepMs,
+    int blurRetryCount = 0,
+    int captureMs = 0,
+  }) async {
+    final ocrPhaseWatch = Stopwatch()..start();
 
     if (input.mode == ScanMode.graded) {
       return _processGradedCapture(
         preprocessed: preprocessed,
         prepMs: prepMs,
-        totalWatch: totalWatch,
+        ocrPhaseWatch: ocrPhaseWatch,
+        blurRetryCount: blurRetryCount,
+        captureMs: captureMs,
         forcePaddleForBottom: input.forcePaddleForBottom,
       );
     }
     return _processRawCapture(
       preprocessed: preprocessed,
       prepMs: prepMs,
-      totalWatch: totalWatch,
+      ocrPhaseWatch: ocrPhaseWatch,
+      blurRetryCount: blurRetryCount,
+      captureMs: captureMs,
       forcePaddleForBottom: input.forcePaddleForBottom,
     );
   }
@@ -80,7 +101,9 @@ class CardScanPipeline {
   Future<CapturePipelineOutcome> _processRawCapture({
     required PreprocessedPhotoResult preprocessed,
     required int prepMs,
-    required Stopwatch totalWatch,
+    required Stopwatch ocrPhaseWatch,
+    required int blurRetryCount,
+    required int captureMs,
     required bool forcePaddleForBottom,
   }) async {
     final topPayload = preprocessed.topStrip!;
@@ -285,8 +308,8 @@ class CardScanPipeline {
       paddleOcrMs = paddleWatch.elapsedMilliseconds;
     }
 
-    totalWatch.stop();
-    final totalMs = totalWatch.elapsedMilliseconds;
+    ocrPhaseWatch.stop();
+    final totalMs = prepMs + ocrPhaseWatch.elapsedMilliseconds;
 
     final extracted = ExtractedFieldsPayload(
       cardName: ExtractedField<String>(
@@ -322,6 +345,8 @@ class CardScanPipeline {
       paddleOcrMs: paddleOcrMs,
       totalMs: totalMs,
       ocrPassesUsed: ocrPasses,
+      captureMs: captureMs,
+      blurRetryCount: blurRetryCount,
     );
 
     final readyForValidation = extracted.cardName.hasValue &&
@@ -369,6 +394,8 @@ class CardScanPipeline {
         paddleOcrMs: paddleOcrMs,
         ocrPasses: ocrPasses,
         totalMs: totalMs,
+        captureMs: captureMs,
+        blurRetryCount: blurRetryCount,
         statusNote:
             '[$qualityFlag] Name=${topData.cardName ?? "?"} #=${numberMatch?.formatted ?? "?"} HP=${topData.hp ?? "?"}',
       ),
@@ -378,7 +405,9 @@ class CardScanPipeline {
   Future<CapturePipelineOutcome> _processGradedCapture({
     required PreprocessedPhotoResult preprocessed,
     required int prepMs,
-    required Stopwatch totalWatch,
+    required Stopwatch ocrPhaseWatch,
+    required int blurRetryCount,
+    required int captureMs,
     required bool forcePaddleForBottom,
   }) async {
     final triPass = preprocessed.slabLabelTriPass!;
@@ -542,8 +571,8 @@ class CardScanPipeline {
       }
     }
 
-    totalWatch.stop();
-    final totalMs = totalWatch.elapsedMilliseconds;
+    ocrPhaseWatch.stop();
+    final totalMs = prepMs + ocrPhaseWatch.elapsedMilliseconds;
 
     final extracted = ExtractedFieldsPayload(
       cardName: ExtractedField<String>(
@@ -595,6 +624,8 @@ class CardScanPipeline {
       paddleOcrMs: paddleOcrMs,
       totalMs: totalMs,
       ocrPassesUsed: ocrPasses,
+      captureMs: captureMs,
+      blurRetryCount: blurRetryCount,
     );
 
     final data = ExtractedCardData(
@@ -630,6 +661,8 @@ class CardScanPipeline {
         paddleOcrMs: paddleOcrMs,
         ocrPasses: ocrPasses,
         totalMs: totalMs,
+        captureMs: captureMs,
+        blurRetryCount: blurRetryCount,
         statusNote:
             'Grader=${grader ?? "?"} Grade=${grade ?? "?"} Cert=${certNumber ?? "?"}',
       ),

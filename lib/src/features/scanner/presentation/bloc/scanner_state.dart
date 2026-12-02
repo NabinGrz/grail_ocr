@@ -11,6 +11,7 @@ class ScannerState {
     this.showDebugOverlay = false,
     this.forcePaddleForBottom = false,
     this.isCapturing = false,
+    this.captureStatus,
     this.debugMetrics = const ScannerDebugMetrics(),
     this.capturedData,
     this.selectedFinish = CardFinish.normal,
@@ -26,6 +27,7 @@ class ScannerState {
   final bool showDebugOverlay;
   final bool forcePaddleForBottom;
   final bool isCapturing;
+  final String? captureStatus;
   final ScannerDebugMetrics debugMetrics;
   final ExtractedCardData? capturedData;
   final CardFinish selectedFinish;
@@ -43,6 +45,8 @@ class ScannerState {
     bool? showDebugOverlay,
     bool? forcePaddleForBottom,
     bool? isCapturing,
+    String? captureStatus,
+    bool clearCaptureStatus = false,
     ScannerDebugMetrics? debugMetrics,
     ExtractedCardData? capturedData,
     bool clearCapturedData = false,
@@ -62,6 +66,9 @@ class ScannerState {
       showDebugOverlay: showDebugOverlay ?? this.showDebugOverlay,
       forcePaddleForBottom: forcePaddleForBottom ?? this.forcePaddleForBottom,
       isCapturing: isCapturing ?? this.isCapturing,
+      captureStatus: clearCaptureStatus
+          ? null
+          : (captureStatus ?? this.captureStatus),
       debugMetrics: debugMetrics ?? this.debugMetrics,
       capturedData:
           clearCapturedData ? null : (capturedData ?? this.capturedData),

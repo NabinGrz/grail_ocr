@@ -166,6 +166,11 @@ void main() {
               ocrMs: 30,
               ocrPasses: 2,
               totalMs: 42,
+              captureMs: 640,
+              blurRetryCount: 2,
+              focusMs: 460,
+              afLockApplied: true,
+              aeLockApplied: false,
             ),
             hasDebugSnapshots: true,
             savedDebugRoisPath: '/tmp/grail_debug_rois_1',
@@ -180,6 +185,14 @@ void main() {
       find.textContaining(
         'Timing: prep 12ms | ocr 30ms (2p) | total 42ms | autoCrop=NO | pass: clahe',
       ),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('Capture: 640ms | retries=2'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('AF/AE: focus 460ms | afLock=ON | aeLock=OFF'),
       findsOneWidget,
     );
     expect(
@@ -298,5 +311,54 @@ void main() {
     expect(find.byType(MatchConfirmationSheet), findsOneWidget);
     expect(find.widgetWithText(TextFormField, 'Gholdengo ex'), findsOneWidget);
     expect(find.widgetWithText(TextFormField, '139/182'), findsOneWidget);
+  });
+
+  testWidgets('MatchConfirmationSheet displays best-of-N blur guidance when blurRetryCount > 0', (
+    tester,
+  ) async {
+    const data = ExtractedCardData(
+      mode: ScanMode.raw,
+      readyForValidation: false,
+      captureMetrics: CaptureMetrics(
+        sharpnessScore: 28.0,
+        glareRatio: 0.02,
+        isBlurry: true,
+        prepMs: 20,
+        ocrMs: 80,
+        totalMs: 100,
+        ocrPassesUsed: 2,
+        captureMs: 680,
+        blurRetryCount: 2,
+      ),
+      extracted: ExtractedFieldsPayload(
+        cardName: ExtractedField<String>(value: 'Pikachu', source: 'ocr_raw'),
+        collectorNumber: ExtractedField<String>(
+          value: '025/198',
+          source: 'ocr_raw',
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MatchConfirmationSheet(
+            data: data,
+            selectedFinish: CardFinish.normal,
+            onSelectFinish: (_) {},
+            onRetake: () {},
+            onConfirm: (_) {},
+          ),
+        ),
+      ),
+    );
+
+    expect(find.textContaining('Blur detected'), findsOneWidget);
+    expect(
+      find.textContaining(
+        'Blur detected (best of 3) - hold steady or tap card to focus',
+      ),
+      findsOneWidget,
+    );
   });
 }

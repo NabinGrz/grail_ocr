@@ -15,6 +15,11 @@ class ScannerDebugMetrics {
     this.paddleOcrMs = 0,
     this.ocrPasses = 0,
     this.totalMs = 0,
+    this.captureMs = 0,
+    this.blurRetryCount = 0,
+    this.focusMs = 0,
+    this.afLockApplied,
+    this.aeLockApplied,
     this.statusNote = 'Ready',
   });
 
@@ -33,5 +38,42 @@ class ScannerDebugMetrics {
   final int paddleOcrMs;
   final int ocrPasses;
   final int totalMs;
+  final int captureMs;
+  final int blurRetryCount;
+  final int focusMs;
+  final bool? afLockApplied;
+  final bool? aeLockApplied;
   final String statusNote;
+
+  ScannerDebugMetrics copyWith({
+    int? captureMs,
+    int? blurRetryCount,
+    int? focusMs,
+    bool? afLockApplied,
+    bool? aeLockApplied,
+  }) {
+    return ScannerDebugMetrics(
+      sharpnessScore: sharpnessScore,
+      glareRatio: glareRatio,
+      isBlurry: isBlurry,
+      hasGlare: hasGlare,
+      cardAutoCropped: cardAutoCropped,
+      activeBottomPass: activeBottomPass,
+      parsedName: parsedName,
+      parsedNumber: parsedNumber,
+      roiOcrTexts: roiOcrTexts,
+      detectedBarcodes: detectedBarcodes,
+      prepMs: prepMs,
+      ocrMs: ocrMs,
+      paddleOcrMs: paddleOcrMs,
+      ocrPasses: ocrPasses,
+      totalMs: totalMs,
+      captureMs: captureMs ?? this.captureMs,
+      blurRetryCount: blurRetryCount ?? this.blurRetryCount,
+      focusMs: focusMs ?? this.focusMs,
+      afLockApplied: afLockApplied ?? this.afLockApplied,
+      aeLockApplied: aeLockApplied ?? this.aeLockApplied,
+      statusNote: statusNote,
+    );
+  }
 }

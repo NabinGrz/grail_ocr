@@ -209,7 +209,14 @@ class _MatchConfirmationSheetState extends State<MatchConfirmationSheet> {
     final metrics = current.captureMetrics;
     final issues = <String>[];
     if (metrics.isBlurry) {
-      issues.add('Blur detected');
+      if (metrics.blurRetryCount > 0) {
+        final attempts = metrics.blurRetryCount + 1;
+        issues.add(
+          'Blur detected (best of $attempts) - hold steady or tap card to focus',
+        );
+      } else {
+        issues.add('Blur detected');
+      }
     }
     if (metrics.hasGlare) {
       issues.add('Glare detected');

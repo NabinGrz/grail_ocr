@@ -810,6 +810,84 @@ void main() {
       expect(cubit.state.capturedData, isNull);
     });
 
+    test('ScannerCubit beginCapture guards concurrent captures, tracks captureStatus, and supports cancelCapture', () async {
+      final tempRoot = await Directory.systemTemp.createTemp('grail_cubit_guard_');
+      addTearDown(() async {
+        if (await tempRoot.exists()) {
+          await tempRoot.delete(recursive: true);
+        }
+      });
+
+      final cubit = ScannerCubit(
+        pipeline: CardScanPipeline(
+          preprocessor: const FramePreprocessor(),
+          visionEngine: _StubVisionEngine((_, _) => const []),
+        ),
+        hapticFeedback: () async {},
+        tempDirectoryProvider: () async => tempRoot,
+      );
+      addTearDown(cubit.close);
+
+      // Camera not ready -> beginCapture rejected.
+      expect(cubit.beginCapture(status: 'Focusing...'), isFalse);
+      expect(cubit.state.isCapturing, isFalse);
+
+      cubit.setCameraReady(true);
+      expect(cubit.beginCapture(status: 'Focusing...'), isTrue);
+      expect(cubit.state.isCapturing, isTrue);
+      expect(cubit.state.captureStatus, 'Focusing...');
+
+      // Concurrent beginCapture rejected while in-flight.
+      expect(cubit.beginCapture(status: 'Capturing...'), isFalse);
+
+      cubit.updateCaptureStatus('Capturing...');
+      expect(cubit.state.captureStatus, 'Capturing...');
+
+      // Unmarked concurrent captureAndExtract is rejected and cleans up temp file.
+      final rejectedPhoto = File('${tempRoot.path}/rejected.jpg')
+        ..writeAsBytesSync(_buildSyntheticJpeg());
+      await cubit.captureAndExtract(
+        photoPath: rejectedPhoto.path,
+        viewportSize: const Size(390, 844),
+      );
+      expect(await rejectedPhoto.exists(), isFalse);
+      expect(cubit.state.isCapturing, isTrue);
+
+      cubit.cancelCapture();
+      expect(cubit.state.isCapturing, isFalse);
+      expect(cubit.state.captureStatus, isNull);
+
+      // Active capture session proceeds to extraction and clears status on finish.
+      expect(cubit.beginCapture(status: 'Capturing...'), isTrue);
+      final acceptedPhoto = File('${tempRoot.path}/accepted.jpg')
+        ..writeAsBytesSync(_buildSyntheticJpeg());
+      await cubit.captureAndExtract(
+        photoPath: acceptedPhoto.path,
+        viewportSize: const Size(390, 844),
+        fromActiveCaptureSession: true,
+        focusMs: 465,
+        afLockApplied: true,
+        aeLockApplied: false,
+      );
+      expect(await acceptedPhoto.exists(), isFalse);
+      expect(cubit.state.isCapturing, isFalse);
+      expect(cubit.state.captureStatus, isNull);
+      expect(cubit.state.capturedData, isNotNull);
+      expect(cubit.state.debugMetrics.focusMs, 465);
+      expect(cubit.state.debugMetrics.afLockApplied, isTrue);
+      expect(cubit.state.debugMetrics.aeLockApplied, isFalse);
+      expect(
+        cubit.state.capturedData!.captureMetrics.toJson().containsKey('focusMs'),
+        isFalse,
+      );
+
+      // setCameraReady(false) (e.g. lifecycle pause/dispose) clears in-flight capture state.
+      expect(cubit.beginCapture(status: 'Focusing...'), isTrue);
+      cubit.setCameraReady(false);
+      expect(cubit.state.isCapturing, isFalse);
+      expect(cubit.state.captureStatus, isNull);
+    });
+
     test('serializes single-shot ExtractedCardData.toJson() schema cleanly', () {
       const data = ExtractedCardData(
         mode: ScanMode.graded,

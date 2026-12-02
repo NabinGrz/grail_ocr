@@ -94,6 +94,18 @@ class DebugMetricsOverlay extends StatelessWidget {
               'autoCrop=${metrics.cardAutoCropped ? "YES" : "NO"}'
               '${metrics.activeBottomPass != null ? " | pass: ${metrics.activeBottomPass}" : ""}',
             ),
+            if (metrics.captureMs > 0 || metrics.blurRetryCount > 0)
+              Text(
+                'Capture: ${metrics.captureMs}ms | retries=${metrics.blurRetryCount}',
+              ),
+            if (metrics.afLockApplied != null ||
+                metrics.aeLockApplied != null ||
+                metrics.focusMs > 0)
+              Text(
+                'AF/AE: focus ${metrics.focusMs}ms | '
+                'afLock=${_lockStatusLabel(metrics.afLockApplied)} | '
+                'aeLock=${_lockStatusLabel(metrics.aeLockApplied)}',
+              ),
             const SizedBox(height: 4),
             Wrap(
               spacing: 8,
@@ -162,5 +174,12 @@ class DebugMetricsOverlay extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  static String _lockStatusLabel(bool? applied) {
+    if (applied == null) {
+      return '-';
+    }
+    return applied ? 'ON' : 'OFF';
   }
 }

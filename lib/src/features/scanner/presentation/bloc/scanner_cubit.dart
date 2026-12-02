@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -13,6 +14,36 @@ import '../../domain/entities/scanner_failure.dart';
 import '../../domain/entities/scanner_guide_geometry.dart';
 import '../../domain/services/card_scan_pipeline.dart';
 import 'scanner_state.dart';
+
+/// Maximum total frames captured in a best-of-N blur retry sequence.
+const int kMaxBlurCaptureAttempts = 3;
+
+/// Delay between blurry frame retries to let hand jitter settle.
+const int kBlurRetakeDelayMs = 150;
+
+class BestFrameSelection {
+  const BestFrameSelection({
+    required this.rawPhotoPath,
+    required this.input,
+    required this.preprocessed,
+    required this.prepMs,
+    required this.blurRetryCount,
+    required this.captureMs,
+    required this.focusMs,
+    this.afLockApplied,
+    this.aeLockApplied,
+  });
+
+  final String rawPhotoPath;
+  final CapturedPhotoInput input;
+  final PreprocessedPhotoResult preprocessed;
+  final int prepMs;
+  final int blurRetryCount;
+  final int captureMs;
+  final int focusMs;
+  final bool? afLockApplied;
+  final bool? aeLockApplied;
+}
 
 class ScannerCubit extends Cubit<ScannerState> {
   ScannerCubit({
@@ -30,11 +61,24 @@ class ScannerCubit extends Cubit<ScannerState> {
   CaptureDebugSource? _latestDebugSource;
 
   void setCameraReady(bool ready) {
-    emit(state.copyWith(isCameraReady: ready, clearFailure: true));
+    emit(
+      state.copyWith(
+        isCameraReady: ready,
+        isCapturing: ready ? null : false,
+        clearCaptureStatus: !ready,
+        clearFailure: true,
+      ),
+    );
   }
 
   void reportFailure(ScannerFailure failure) {
-    emit(state.copyWith(failure: failure, isCapturing: false));
+    emit(
+      state.copyWith(
+        failure: failure,
+        isCapturing: false,
+        clearCaptureStatus: true,
+      ),
+    );
   }
 
   void clearFailure() {
@@ -106,14 +150,56 @@ class ScannerCubit extends Cubit<ScannerState> {
     );
   }
 
+  /// Marks a capture session as in-flight before `takePicture` runs so
+  /// double-taps cannot overlap camera hardware requests.
+  bool beginCapture({String status = 'Capturing...'}) {
+    if (state.isCapturing || !state.isCameraReady) {
+      return false;
+    }
+    emit(
+      state.copyWith(
+        isCapturing: true,
+        captureStatus: status,
+        clearNonBlockingHint: true,
+        clearSavedDebugRoisPath: true,
+        clearFailure: true,
+      ),
+    );
+    return true;
+  }
+
+  void updateCaptureStatus(String status) {
+    if (!state.isCapturing || isClosed) {
+      return;
+    }
+    emit(state.copyWith(captureStatus: status));
+  }
+
+  void cancelCapture() {
+    if (!state.isCapturing || isClosed) {
+      return;
+    }
+    emit(
+      state.copyWith(
+        isCapturing: false,
+        clearCaptureStatus: true,
+      ),
+    );
+  }
+
   /// Processes a single high-resolution still photo captured via `takePicture`,
   /// deleting the raw full-res temp file immediately once preprocessing finishes.
   Future<void> captureAndExtract({
     required String photoPath,
     required Size viewportSize,
     int sensorOrientation = 90,
+    bool fromActiveCaptureSession = false,
+    int focusMs = 0,
+    bool? afLockApplied,
+    bool? aeLockApplied,
   }) async {
-    if (state.isCapturing || !state.isCameraReady) {
+    if ((!fromActiveCaptureSession && state.isCapturing) ||
+        !state.isCameraReady) {
       _deleteRawTempPhoto(photoPath);
       return;
     }
@@ -121,6 +207,7 @@ class ScannerCubit extends Cubit<ScannerState> {
     emit(
       state.copyWith(
         isCapturing: true,
+        captureStatus: 'Extracting...',
         clearNonBlockingHint: true,
         clearSavedDebugRoisPath: true,
         clearFailure: true,
@@ -129,47 +216,20 @@ class ScannerCubit extends Cubit<ScannerState> {
 
     try {
       final tempDir = await _tempDirectoryProvider();
-      final guide = ScannerGuideGeometry.computeNormalizedGuideRect(
-        viewportSize,
-        state.mode,
+      final input = _buildCapturedPhotoInput(
+        photoPath: photoPath,
+        outputDirectoryPath: tempDir.path,
+        viewportSize: viewportSize,
+        sensorOrientation: sensorOrientation,
       );
 
-      final outcome = await _pipeline.processCapturedPhoto(
-        CapturedPhotoInput(
-          photoPath: photoPath,
-          outputDirectoryPath: tempDir.path,
-          previewAspectRatio: viewportSize.width / viewportSize.height,
-          normalizedGuide: NormalizedRect(
-            left: guide.left,
-            top: guide.top,
-            width: guide.width,
-            height: guide.height,
-          ),
-          mode: state.mode,
-          sensorOrientation: sensorOrientation,
-          forcePaddleForBottom: state.forcePaddleForBottom,
-        ),
-      );
+      final outcome = await _pipeline.processCapturedPhoto(input);
 
-      if (isClosed) {
-        return;
-      }
-
-      _latestDebugSource = outcome.debugSource;
-      await _hapticFeedback();
-      if (isClosed) {
-        return;
-      }
-
-      emit(
-        state.copyWith(
-          isCapturing: false,
-          capturedData: outcome.extractedData,
-          debugMetrics: outcome.debugMetrics,
-          hasDebugSnapshots: true,
-          clearNonBlockingHint: true,
-          clearFailure: true,
-        ),
+      await _emitExtractionOutcome(
+        outcome,
+        focusMs: focusMs,
+        afLockApplied: afLockApplied,
+        aeLockApplied: aeLockApplied,
       );
     } catch (error) {
       if (isClosed) {
@@ -185,12 +245,313 @@ class ScannerCubit extends Cubit<ScannerState> {
       emit(
         state.copyWith(
           isCapturing: false,
+          clearCaptureStatus: true,
           failure: failure,
         ),
       );
     } finally {
       _deleteRawTempPhoto(photoPath);
     }
+  }
+
+  /// Captures up to [maxAttempts] frames, preprocessing each to check
+  /// sharpness and stopping early as soon as a non-blurry frame is found.
+  /// Discarded raw and cropped JPEGs are deleted immediately and in `finally`.
+  Future<BestFrameSelection?> acquireBestFrame({
+    required Future<String?> Function() capturePhoto,
+    required Size viewportSize,
+    int sensorOrientation = 90,
+    int maxAttempts = kMaxBlurCaptureAttempts,
+    Duration retryDelay = const Duration(milliseconds: kBlurRetakeDelayMs),
+    Future<void> Function(Duration)? delay,
+    Stopwatch? captureWatch,
+    int focusMs = 0,
+    bool? afLockApplied,
+    bool? aeLockApplied,
+  }) async {
+    final watch = captureWatch ?? (Stopwatch()..start());
+    final wait = delay ?? Future<void>.delayed;
+    final effectiveMaxAttempts = math.max(1, maxAttempts);
+    final tempDir = await _tempDirectoryProvider();
+
+    BestFrameSelection? best;
+    String? pendingRawPath;
+    PreprocessedPhotoResult? pendingPreprocessed;
+    var attemptsMade = 0;
+    var transferred = false;
+
+    try {
+      for (var attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
+        if (isClosed || !state.isCameraReady || !state.isCapturing) {
+          return null;
+        }
+        if (attempt > 1) {
+          updateCaptureStatus(
+            'Blurry - retrying ($attempt/$effectiveMaxAttempts)...',
+          );
+          await wait(retryDelay);
+          if (isClosed || !state.isCameraReady || !state.isCapturing) {
+            return null;
+          }
+        }
+
+        final photoPath = await capturePhoto();
+        if (photoPath == null) {
+          return null;
+        }
+        pendingRawPath = photoPath;
+        if (isClosed || !state.isCameraReady || !state.isCapturing) {
+          return null;
+        }
+
+        final input = _buildCapturedPhotoInput(
+          photoPath: photoPath,
+          outputDirectoryPath: tempDir.path,
+          viewportSize: viewportSize,
+          sensorOrientation: sensorOrientation,
+        );
+        final prepWatch = Stopwatch()..start();
+        final preprocessed = await _pipeline.preprocessPhoto(input);
+        prepWatch.stop();
+        pendingPreprocessed = preprocessed;
+
+        if (isClosed || !state.isCameraReady || !state.isCapturing) {
+          return null;
+        }
+
+        attemptsMade = attempt;
+        final candidate = BestFrameSelection(
+          rawPhotoPath: photoPath,
+          input: input,
+          preprocessed: preprocessed,
+          prepMs: prepWatch.elapsedMilliseconds,
+          blurRetryCount: 0,
+          captureMs: 0,
+          focusMs: focusMs,
+          afLockApplied: afLockApplied,
+          aeLockApplied: aeLockApplied,
+        );
+        pendingRawPath = null;
+        pendingPreprocessed = null;
+
+        if (best == null) {
+          best = candidate;
+        } else if (preprocessed.sharpnessScore >
+            best.preprocessed.sharpnessScore) {
+          discardBestFrame(best);
+          best = candidate;
+        } else {
+          discardBestFrame(candidate);
+        }
+
+        if (!preprocessed.isBlurry) {
+          break;
+        }
+      }
+
+      if (best == null) {
+        return null;
+      }
+
+      watch.stop();
+      final selected = BestFrameSelection(
+        rawPhotoPath: best.rawPhotoPath,
+        input: best.input,
+        preprocessed: best.preprocessed,
+        prepMs: best.prepMs,
+        blurRetryCount: math.max(0, attemptsMade - 1),
+        captureMs: watch.elapsedMilliseconds,
+        focusMs: focusMs,
+        afLockApplied: afLockApplied,
+        aeLockApplied: aeLockApplied,
+      );
+      transferred = true;
+      return selected;
+    } finally {
+      if (pendingRawPath != null) {
+        _deleteRawTempPhoto(pendingRawPath);
+      }
+      final pendingCroppedPath = pendingPreprocessed?.croppedCardJpegPath;
+      if (pendingCroppedPath != null) {
+        _deleteRawTempPhoto(pendingCroppedPath);
+      }
+      if (!transferred && best != null) {
+        discardBestFrame(best);
+      }
+    }
+  }
+
+  /// Runs OCR once on the winning [selection] and always cleans up its raw
+  /// temp JPEG in `finally`.
+  Future<void> extractBestFrame(BestFrameSelection selection) async {
+    try {
+      if (isClosed) {
+        return;
+      }
+      updateCaptureStatus('Extracting...');
+
+      final outcome = await _pipeline.processPreprocessedPhoto(
+        preprocessed: selection.preprocessed,
+        input: selection.input,
+        prepMs: selection.prepMs,
+        blurRetryCount: selection.blurRetryCount,
+        captureMs: selection.captureMs,
+      );
+
+      await _emitExtractionOutcome(
+        outcome,
+        focusMs: selection.focusMs,
+        afLockApplied: selection.afLockApplied,
+        aeLockApplied: selection.aeLockApplied,
+      );
+    } catch (error) {
+      if (isClosed) {
+        return;
+      }
+      final failure = error is ScannerFailure
+          ? error
+          : ScannerFailure(
+              kind: ScannerFailureKind.unknown,
+              message: 'Photo capture extraction failed: $error',
+              cause: error,
+            );
+      emit(
+        state.copyWith(
+          isCapturing: false,
+          clearCaptureStatus: true,
+          failure: failure,
+        ),
+      );
+    } finally {
+      _deleteRawTempPhoto(selection.rawPhotoPath);
+    }
+  }
+
+  /// Captures up to [maxAttempts] frames, picks the sharpest frame (stopping
+  /// early once a frame is sharp), and runs OCR once on the winner.
+  Future<void> captureAndExtractBestOf({
+    required Future<String?> Function() capturePhoto,
+    required Size viewportSize,
+    int sensorOrientation = 90,
+    int maxAttempts = kMaxBlurCaptureAttempts,
+    Duration retryDelay = const Duration(milliseconds: kBlurRetakeDelayMs),
+    Future<void> Function(Duration)? delay,
+    int focusMs = 0,
+    bool? afLockApplied,
+    bool? aeLockApplied,
+  }) async {
+    final captureWatch = Stopwatch()..start();
+    if (!beginCapture(status: 'Capturing...')) {
+      return;
+    }
+
+    BestFrameSelection? selection;
+    try {
+      selection = await acquireBestFrame(
+        capturePhoto: capturePhoto,
+        viewportSize: viewportSize,
+        sensorOrientation: sensorOrientation,
+        maxAttempts: maxAttempts,
+        retryDelay: retryDelay,
+        delay: delay,
+        captureWatch: captureWatch,
+        focusMs: focusMs,
+        afLockApplied: afLockApplied,
+        aeLockApplied: aeLockApplied,
+      );
+      if (selection == null || isClosed || !state.isCameraReady) {
+        if (selection != null) {
+          discardBestFrame(selection);
+        }
+        cancelCapture();
+        return;
+      }
+      final readySelection = selection;
+      selection = null;
+      await extractBestFrame(readySelection);
+    } catch (error) {
+      if (selection != null) {
+        discardBestFrame(selection);
+      }
+      cancelCapture();
+      if (!isClosed) {
+        final failure = error is ScannerFailure
+            ? error
+            : ScannerFailure(
+                kind: ScannerFailureKind.unknown,
+                message: 'Photo capture extraction failed: $error',
+                cause: error,
+              );
+        reportFailure(failure);
+      }
+    }
+  }
+
+  void discardBestFrame(BestFrameSelection selection) {
+    _deleteRawTempPhoto(selection.rawPhotoPath);
+    final croppedPath = selection.preprocessed.croppedCardJpegPath;
+    if (croppedPath != null) {
+      _deleteRawTempPhoto(croppedPath);
+    }
+  }
+
+  CapturedPhotoInput _buildCapturedPhotoInput({
+    required String photoPath,
+    required String outputDirectoryPath,
+    required Size viewportSize,
+    required int sensorOrientation,
+  }) {
+    final guide = ScannerGuideGeometry.computeNormalizedGuideRect(
+      viewportSize,
+      state.mode,
+    );
+    return CapturedPhotoInput(
+      photoPath: photoPath,
+      outputDirectoryPath: outputDirectoryPath,
+      previewAspectRatio: viewportSize.width / viewportSize.height,
+      normalizedGuide: NormalizedRect(
+        left: guide.left,
+        top: guide.top,
+        width: guide.width,
+        height: guide.height,
+      ),
+      mode: state.mode,
+      sensorOrientation: sensorOrientation,
+      forcePaddleForBottom: state.forcePaddleForBottom,
+    );
+  }
+
+  Future<void> _emitExtractionOutcome(
+    CapturePipelineOutcome outcome, {
+    required int focusMs,
+    required bool? afLockApplied,
+    required bool? aeLockApplied,
+  }) async {
+    if (isClosed) {
+      return;
+    }
+
+    _latestDebugSource = outcome.debugSource;
+    await _hapticFeedback();
+    if (isClosed) {
+      return;
+    }
+
+    emit(
+      state.copyWith(
+        isCapturing: false,
+        clearCaptureStatus: true,
+        capturedData: outcome.extractedData,
+        debugMetrics: outcome.debugMetrics.copyWith(
+          focusMs: focusMs,
+          afLockApplied: afLockApplied,
+          aeLockApplied: aeLockApplied,
+        ),
+        hasDebugSnapshots: true,
+        clearNonBlockingHint: true,
+        clearFailure: true,
+      ),
+    );
   }
 
   Future<void> saveDebugRois() async {
