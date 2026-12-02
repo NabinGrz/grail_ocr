@@ -347,6 +347,8 @@ class CardScanPipeline {
       ocrPassesUsed: ocrPasses,
       captureMs: captureMs,
       blurRetryCount: blurRetryCount,
+      localGlareRatio: preprocessed.localGlareRatio,
+      glareZone: preprocessed.glareZone,
     );
 
     final readyForValidation = extracted.cardName.hasValue &&
@@ -382,6 +384,9 @@ class CardScanPipeline {
       debugMetrics: ScannerDebugMetrics(
         sharpnessScore: preprocessed.sharpnessScore,
         glareRatio: preprocessed.glareRatio,
+        localGlareRatio: preprocessed.localGlareRatio,
+        glareZone: preprocessed.glareZone,
+        zoneGlareRatios: preprocessed.zoneGlareRatios,
         isBlurry: preprocessed.isBlurry,
         hasGlare: preprocessed.hasGlare,
         cardAutoCropped: preprocessed.cardAutoCropped,
@@ -626,6 +631,8 @@ class CardScanPipeline {
       ocrPassesUsed: ocrPasses,
       captureMs: captureMs,
       blurRetryCount: blurRetryCount,
+      localGlareRatio: preprocessed.localGlareRatio,
+      glareZone: preprocessed.glareZone,
     );
 
     final data = ExtractedCardData(
@@ -648,6 +655,9 @@ class CardScanPipeline {
       debugMetrics: ScannerDebugMetrics(
         sharpnessScore: preprocessed.sharpnessScore,
         glareRatio: preprocessed.glareRatio,
+        localGlareRatio: preprocessed.localGlareRatio,
+        glareZone: preprocessed.glareZone,
+        zoneGlareRatios: preprocessed.zoneGlareRatios,
         isBlurry: preprocessed.isBlurry,
         hasGlare: preprocessed.hasGlare,
         cardAutoCropped: preprocessed.cardAutoCropped,

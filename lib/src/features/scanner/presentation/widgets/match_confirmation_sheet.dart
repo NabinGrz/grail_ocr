@@ -219,7 +219,7 @@ class _MatchConfirmationSheetState extends State<MatchConfirmationSheet> {
       }
     }
     if (metrics.hasGlare) {
-      issues.add('Glare detected');
+      issues.add('Glare detected - tilt the card slightly to avoid reflections');
     }
     if (!current.hasRequiredFields) {
       issues.add('Required fields incomplete');

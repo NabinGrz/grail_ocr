@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:path/path.dart' as p;
@@ -384,10 +385,13 @@ class ScannerCubit extends Cubit<ScannerState> {
   /// Runs OCR once on the winning [selection] and always cleans up its raw
   /// temp JPEG in `finally`.
   Future<void> extractBestFrame(BestFrameSelection selection) async {
+    if (isClosed || !state.isCameraReady) {
+      discardBestFrame(selection);
+      cancelCapture();
+      return;
+    }
+
     try {
-      if (isClosed) {
-        return;
-      }
       updateCaptureStatus('Extracting...');
 
       final outcome = await _pipeline.processPreprocessedPhoto(
@@ -460,9 +464,6 @@ class ScannerCubit extends Cubit<ScannerState> {
         aeLockApplied: aeLockApplied,
       );
       if (selection == null || isClosed || !state.isCameraReady) {
-        if (selection != null) {
-          discardBestFrame(selection);
-        }
         cancelCapture();
         return;
       }
@@ -470,9 +471,6 @@ class ScannerCubit extends Cubit<ScannerState> {
       selection = null;
       await extractBestFrame(readySelection);
     } catch (error) {
-      if (selection != null) {
-        discardBestFrame(selection);
-      }
       cancelCapture();
       if (!isClosed) {
         final failure = error is ScannerFailure
@@ -483,6 +481,11 @@ class ScannerCubit extends Cubit<ScannerState> {
                 cause: error,
               );
         reportFailure(failure);
+      }
+    } finally {
+      if (selection != null) {
+        discardBestFrame(selection);
+        selection = null;
       }
     }
   }
@@ -537,16 +540,35 @@ class ScannerCubit extends Cubit<ScannerState> {
       return;
     }
 
+    final finalMetrics = outcome.debugMetrics.copyWith(
+      focusMs: focusMs,
+      afLockApplied: afLockApplied,
+      aeLockApplied: aeLockApplied,
+    );
+
+    if (kDebugMode) {
+      final zonesCsv = finalMetrics.zoneGlareRatios.entries
+          .map((e) => '${e.key}=${e.value.toStringAsFixed(4)}')
+          .join(';');
+      debugPrint(
+        'GRAIL_SCAN,${outcome.extractedData.mode.name},'
+        '${finalMetrics.sharpnessScore.toStringAsFixed(2)},'
+        '${finalMetrics.glareRatio.toStringAsFixed(4)},'
+        '$zonesCsv,'
+        '${finalMetrics.blurRetryCount},'
+        '${finalMetrics.afLockApplied},'
+        '${finalMetrics.aeLockApplied},'
+        '${finalMetrics.focusMs},'
+        '${finalMetrics.captureMs}',
+      );
+    }
+
     emit(
       state.copyWith(
         isCapturing: false,
         clearCaptureStatus: true,
         capturedData: outcome.extractedData,
-        debugMetrics: outcome.debugMetrics.copyWith(
-          focusMs: focusMs,
-          afLockApplied: afLockApplied,
-          aeLockApplied: aeLockApplied,
-        ),
+        debugMetrics: finalMetrics,
         hasDebugSnapshots: true,
         clearNonBlockingHint: true,
         clearFailure: true,

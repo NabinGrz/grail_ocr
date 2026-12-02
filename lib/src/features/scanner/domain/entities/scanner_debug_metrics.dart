@@ -2,6 +2,9 @@ class ScannerDebugMetrics {
   const ScannerDebugMetrics({
     this.sharpnessScore = 0.0,
     this.glareRatio = 0.0,
+    this.localGlareRatio = 0.0,
+    this.glareZone,
+    this.zoneGlareRatios = const {},
     this.isBlurry = false,
     this.hasGlare = false,
     this.cardAutoCropped = false,
@@ -25,6 +28,9 @@ class ScannerDebugMetrics {
 
   final double sharpnessScore;
   final double glareRatio;
+  final double localGlareRatio;
+  final String? glareZone;
+  final Map<String, double> zoneGlareRatios;
   final bool isBlurry;
   final bool hasGlare;
   final bool cardAutoCropped;
@@ -46,6 +52,9 @@ class ScannerDebugMetrics {
   final String statusNote;
 
   ScannerDebugMetrics copyWith({
+    double? localGlareRatio,
+    String? glareZone,
+    Map<String, double>? zoneGlareRatios,
     int? captureMs,
     int? blurRetryCount,
     int? focusMs,
@@ -55,6 +64,9 @@ class ScannerDebugMetrics {
     return ScannerDebugMetrics(
       sharpnessScore: sharpnessScore,
       glareRatio: glareRatio,
+      localGlareRatio: localGlareRatio ?? this.localGlareRatio,
+      glareZone: glareZone ?? this.glareZone,
+      zoneGlareRatios: zoneGlareRatios ?? this.zoneGlareRatios,
       isBlurry: isBlurry,
       hasGlare: hasGlare,
       cardAutoCropped: cardAutoCropped,

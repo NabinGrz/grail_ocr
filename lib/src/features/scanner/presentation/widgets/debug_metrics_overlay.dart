@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../data/vision/frame_preprocessor.dart';
 import '../../domain/entities/scanner_debug_metrics.dart';
 
 class DebugMetricsOverlay extends StatelessWidget {
@@ -94,6 +95,17 @@ class DebugMetricsOverlay extends StatelessWidget {
               'autoCrop=${metrics.cardAutoCropped ? "YES" : "NO"}'
               '${metrics.activeBottomPass != null ? " | pass: ${metrics.activeBottomPass}" : ""}',
             ),
+            if (metrics.glareZone != null || metrics.localGlareRatio > 0)
+              Text(
+                'LocalGlare: max ${(metrics.localGlareRatio * 100).toStringAsFixed(1)}% '
+                '@${metrics.glareZone ?? "-"}'
+                '${metrics.localGlareRatio > kDefaultLocalGlareThreshold ? " (would flag)" : ""}',
+                style: TextStyle(
+                  color: metrics.localGlareRatio > kDefaultLocalGlareThreshold
+                      ? Colors.orangeAccent
+                      : Colors.white70,
+                ),
+              ),
             if (metrics.captureMs > 0 || metrics.blurRetryCount > 0)
               Text(
                 'Capture: ${metrics.captureMs}ms | retries=${metrics.blurRetryCount}',

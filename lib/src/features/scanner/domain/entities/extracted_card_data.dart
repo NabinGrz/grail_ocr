@@ -47,6 +47,8 @@ class CaptureMetrics {
     this.ocrPassesUsed = 0,
     this.captureMs = 0,
     this.blurRetryCount = 0,
+    this.localGlareRatio = 0.0,
+    this.glareZone,
   });
 
   final double sharpnessScore;
@@ -61,6 +63,8 @@ class CaptureMetrics {
   final int ocrPassesUsed;
   final int captureMs;
   final int blurRetryCount;
+  final double localGlareRatio;
+  final String? glareZone;
 
   Map<String, Object?> toJson() => {
         'sharpnessScore': double.parse(sharpnessScore.toStringAsFixed(2)),
@@ -75,6 +79,8 @@ class CaptureMetrics {
         'ocrPassesUsed': ocrPassesUsed,
         'captureMs': captureMs,
         'blurRetryCount': blurRetryCount,
+        'localGlareRatio': double.parse(localGlareRatio.toStringAsFixed(4)),
+        'glareZone': glareZone,
       };
 }
 

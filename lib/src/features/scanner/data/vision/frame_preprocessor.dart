@@ -12,6 +12,7 @@ import '../../domain/services/on_device_vision_engine.dart';
 
 const double kDefaultSharpnessThreshold = 40.0;
 const double kDefaultGlareThreshold = 0.30;
+const double kDefaultLocalGlareThreshold = 0.18;
 const double kGlarePixelLuminanceThreshold = 252.0;
 const double kDarkRoiMeanLuminanceThreshold = 90.0;
 const double kDarkCornerLuminanceThreshold = 115.0;
@@ -128,6 +129,9 @@ class PreprocessedPhotoResult {
     required this.hasGlare,
     required this.cardAutoCropped,
     required this.croppedCard,
+    this.localGlareRatio = 0.0,
+    this.glareZone,
+    this.zoneGlareRatios = const {},
     this.croppedCardJpegPath,
     this.topStrip,
     this.bottomLeftCorner,
@@ -143,6 +147,9 @@ class PreprocessedPhotoResult {
   final bool hasGlare;
   final bool cardAutoCropped;
   final CroppedCardSnapshot croppedCard;
+  final double localGlareRatio;
+  final String? glareZone;
+  final Map<String, double> zoneGlareRatios;
   final String? croppedCardJpegPath;
   final VisionImagePayload? topStrip;
   final CornerTriPassPayload? bottomLeftCorner;
@@ -395,6 +402,14 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
     }
 
     if (input.mode == ScanMode.graded) {
+      final slabLeftRect = _percentRect(grayCard, 0.02, 0.00, 0.64, 0.28);
+      final slabRightRect = _percentRect(grayCard, 0.64, 0.00, 0.98, 0.28);
+      final zoneGlareRatios = Map<String, double>.unmodifiable({
+        'slabLeft': _computeGlareRatio(grayCard, slabLeftRect),
+        'slabRight': _computeGlareRatio(grayCard, slabRightRect),
+      });
+      final (localGlareRatio, glareZone) = _summarizeZoneGlare(zoneGlareRatios);
+
       final slabCrop = grayCard.region(activeRoiRect);
       try {
         final normalizedSlab = _normalizeRoiMat(slabCrop);
@@ -408,6 +423,9 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
             hasGlare: hasGlare,
             cardAutoCropped: cardAutoCropped,
             croppedCard: croppedCard,
+            localGlareRatio: localGlareRatio,
+            glareZone: glareZone,
+            zoneGlareRatios: zoneGlareRatios,
             croppedCardJpegPath: croppedCardJpegPath,
             slabBarcodePayload: slabBarcodePayload,
             slabLabelTriPass: slabTriPass,
@@ -434,6 +452,13 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
 
     cv.Mat? topResized;
     try {
+      final zoneGlareRatios = Map<String, double>.unmodifiable({
+        'topStrip': _computeMatGlareRatio(topCrop),
+        'bottomLeft': _computeMatGlareRatio(blCrop),
+        'bottomRight': _computeMatGlareRatio(brCrop),
+      });
+      final (localGlareRatio, glareZone) = _summarizeZoneGlare(zoneGlareRatios);
+
       final topTargetMat = topCrop.cols > kRoiMaxWidthPx
           ? (topResized = cv.resize(topCrop, (
               kRoiMaxWidthPx,
@@ -458,6 +483,9 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
           hasGlare: hasGlare,
           cardAutoCropped: cardAutoCropped,
           croppedCard: croppedCard,
+          localGlareRatio: localGlareRatio,
+          glareZone: glareZone,
+          zoneGlareRatios: zoneGlareRatios,
           croppedCardJpegPath: croppedCardJpegPath,
           topStrip: topPayload,
           bottomLeftCorner: bottomLeftCorner,
@@ -928,6 +956,14 @@ TriPassPayload _buildTriPassFromNormalizedGray(cv.Mat grayMat) {
 
 double _computeGlareRatio(cv.Mat grayCard, cv.Rect roiRect) {
   final roiGray = grayCard.region(roiRect);
+  try {
+    return _computeMatGlareRatio(roiGray);
+  } finally {
+    roiGray.dispose();
+  }
+}
+
+double _computeMatGlareRatio(cv.Mat roiGray) {
   cv.Mat? glareMask;
   try {
     final (_, mask) = cv.threshold(
@@ -945,8 +981,19 @@ double _computeGlareRatio(cv.Mat grayCard, cv.Rect roiRect) {
     return brightPixels / totalPixels;
   } finally {
     glareMask?.dispose();
-    roiGray.dispose();
   }
+}
+
+(double, String?) _summarizeZoneGlare(Map<String, double> zones) {
+  String? maxZone;
+  var maxRatio = 0.0;
+  for (final entry in zones.entries) {
+    if (maxZone == null || entry.value > maxRatio) {
+      maxZone = entry.key;
+      maxRatio = entry.value;
+    }
+  }
+  return (maxRatio, maxZone);
 }
 
 Uint8List _encodePng(cv.Mat mat) {

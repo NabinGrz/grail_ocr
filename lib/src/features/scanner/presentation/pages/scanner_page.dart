@@ -311,11 +311,10 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
         },
       );
 
-      if (selection == null || !mounted) {
-        if (selection != null) {
-          cubit.discardBestFrame(selection);
-          selection = null;
-        }
+      if (selection == null ||
+          !mounted ||
+          !cubit.state.isCameraReady ||
+          !cubit.state.isCapturing) {
         cubit.cancelCapture();
         return;
       }
@@ -326,9 +325,6 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
       // before OCR begins.
       await cubit.extractBestFrame(readySelection);
     } catch (error) {
-      if (selection != null) {
-        cubit.discardBestFrame(selection);
-      }
       cubit.cancelCapture();
       if (mounted) {
         cubit.reportFailure(
@@ -338,6 +334,11 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
             cause: error,
           ),
         );
+      }
+    } finally {
+      if (selection != null) {
+        cubit.discardBestFrame(selection);
+        selection = null;
       }
     }
   }

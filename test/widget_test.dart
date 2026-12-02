@@ -361,4 +361,105 @@ void main() {
       findsOneWidget,
     );
   });
+
+  testWidgets('DebugMetricsOverlay renders LocalGlare line with (would flag) marker above threshold', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DebugMetricsOverlay(
+            metrics: const ScannerDebugMetrics(
+              sharpnessScore: 115.0,
+              glareRatio: 0.12,
+              localGlareRatio: 0.221,
+              glareZone: 'bottomLeft',
+              prepMs: 18,
+              ocrMs: 40,
+              ocrPasses: 2,
+              totalMs: 58,
+            ),
+            onSaveDebugRois: () {},
+          ),
+        ),
+      ),
+    );
+
+    expect(
+      find.text('LocalGlare: max 22.1% @bottomLeft (would flag)'),
+      findsOneWidget,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DebugMetricsOverlay(
+            metrics: const ScannerDebugMetrics(
+              sharpnessScore: 115.0,
+              glareRatio: 0.05,
+              localGlareRatio: 0.120,
+              glareZone: 'topStrip',
+              prepMs: 18,
+              ocrMs: 40,
+              ocrPasses: 2,
+              totalMs: 58,
+            ),
+            onSaveDebugRois: () {},
+          ),
+        ),
+      ),
+    );
+
+    expect(
+      find.text('LocalGlare: max 12.0% @topStrip'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('MatchConfirmationSheet shows actionable glare guidance preserving Glare detected substring', (
+    tester,
+  ) async {
+    const data = ExtractedCardData(
+      mode: ScanMode.raw,
+      readyForValidation: false,
+      captureMetrics: CaptureMetrics(
+        sharpnessScore: 100.0,
+        glareRatio: 0.35,
+        hasGlare: true,
+        prepMs: 20,
+        ocrMs: 80,
+        totalMs: 100,
+        ocrPassesUsed: 2,
+      ),
+      extracted: ExtractedFieldsPayload(
+        cardName: ExtractedField<String>(value: 'Pikachu', source: 'ocr_raw'),
+        collectorNumber: ExtractedField<String>(
+          value: '025/198',
+          source: 'ocr_raw',
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MatchConfirmationSheet(
+            data: data,
+            selectedFinish: CardFinish.normal,
+            onSelectFinish: (_) {},
+            onRetake: () {},
+            onConfirm: (_) {},
+          ),
+        ),
+      ),
+    );
+
+    expect(find.textContaining('Glare detected'), findsOneWidget);
+    expect(
+      find.textContaining(
+        'Glare detected - tilt the card slightly to avoid reflections',
+      ),
+      findsOneWidget,
+    );
+  });
 }
