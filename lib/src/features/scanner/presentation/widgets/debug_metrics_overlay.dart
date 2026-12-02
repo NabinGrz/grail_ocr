@@ -9,12 +9,16 @@ class DebugMetricsOverlay extends StatelessWidget {
     required this.onSaveDebugRois,
     this.hasDebugSnapshots = false,
     this.savedDebugRoisPath,
+    this.forcePaddleForBottom = false,
+    this.onToggleForcePaddle,
   });
 
   final ScannerDebugMetrics metrics;
   final VoidCallback onSaveDebugRois;
   final bool hasDebugSnapshots;
   final String? savedDebugRoisPath;
+  final bool forcePaddleForBottom;
+  final VoidCallback? onToggleForcePaddle;
 
   @override
   Widget build(BuildContext context) {
@@ -89,6 +93,46 @@ class DebugMetricsOverlay extends StatelessWidget {
               '(${metrics.ocrPasses}p) | total ${metrics.totalMs}ms | '
               'autoCrop=${metrics.cardAutoCropped ? "YES" : "NO"}'
               '${metrics.activeBottomPass != null ? " | pass: ${metrics.activeBottomPass}" : ""}',
+            ),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                FilterChip(
+                  label: const Text(
+                    'Force PaddleOCR',
+                    style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
+                  ),
+                  selected: forcePaddleForBottom,
+                  onSelected:
+                      onToggleForcePaddle == null ? null : (_) => onToggleForcePaddle!(),
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  backgroundColor: Colors.white10,
+                  selectedColor: Colors.cyanAccent.withValues(alpha: 0.25),
+                  checkmarkColor: Colors.cyanAccent,
+                  labelStyle: TextStyle(
+                    color: forcePaddleForBottom
+                        ? Colors.cyanAccent
+                        : Colors.white70,
+                  ),
+                  side: BorderSide(
+                    color: forcePaddleForBottom
+                        ? Colors.cyanAccent
+                        : Colors.white24,
+                  ),
+                ),
+                Text(
+                  'paddleMs: ${metrics.paddleOcrMs}ms',
+                  style: const TextStyle(
+                    color: Colors.cyanAccent,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
             ),
             Text(
               'Parsed: name=${metrics.parsedName ?? "?"} | #=${metrics.parsedNumber ?? "?"}',

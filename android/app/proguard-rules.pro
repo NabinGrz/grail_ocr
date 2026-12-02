@@ -8,3 +8,6 @@
 -keepclassmembers class * implements com.google.firebase.components.ComponentRegistrar {
     <init>();
 }
+
+# Preserve ONNX Runtime Java/JNI classes for flutter_onnxruntime in release R8 builds
+-keep class ai.onnxruntime.** { *; }

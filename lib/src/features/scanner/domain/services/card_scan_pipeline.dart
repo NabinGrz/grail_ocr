@@ -43,10 +43,14 @@ class CardScanPipeline {
   const CardScanPipeline({
     required this._preprocessor,
     required this._visionEngine,
+    this._paddleVisionEngine,
   });
+
+  static const String paddleSourceTag = 'paddle_onnx';
 
   final FramePreprocessor _preprocessor;
   final OnDeviceVisionEngine _visionEngine;
+  final OnDeviceVisionEngine? _paddleVisionEngine;
 
   Future<CapturePipelineOutcome> processCapturedPhoto(
     CapturedPhotoInput input,
@@ -62,12 +66,14 @@ class CardScanPipeline {
         preprocessed: preprocessed,
         prepMs: prepMs,
         totalWatch: totalWatch,
+        forcePaddleForBottom: input.forcePaddleForBottom,
       );
     }
     return _processRawCapture(
       preprocessed: preprocessed,
       prepMs: prepMs,
       totalWatch: totalWatch,
+      forcePaddleForBottom: input.forcePaddleForBottom,
     );
   }
 
@@ -75,6 +81,7 @@ class CardScanPipeline {
     required PreprocessedPhotoResult preprocessed,
     required int prepMs,
     required Stopwatch totalWatch,
+    required bool forcePaddleForBottom,
   }) async {
     final topPayload = preprocessed.topStrip!;
     final blCorner = preprocessed.bottomLeftCorner!;
@@ -198,6 +205,86 @@ class CardScanPipeline {
 
     ocrWatch.stop();
     final ocrMs = ocrWatch.elapsedMilliseconds;
+
+    var paddleOcrMs = 0;
+    final paddleEngine = _paddleVisionEngine;
+    if (paddleEngine != null && (numberMatch == null || forcePaddleForBottom)) {
+      final paddleWatch = Stopwatch()..start();
+      var paddleFoundNumber = false;
+
+      Future<void> runPaddleCorner(
+        String cornerName,
+        CornerTriPassPayload corner,
+      ) async {
+        final rawPayload = corner.raw ??
+            (corner.pass1Label == 'raw' ? corner.pass1 : corner.pass3);
+        final candidates = <(String label, VisionImagePayload payload)>[
+          ('raw', rawPayload),
+          if (corner.meanLuminance < kDarkCornerLuminanceThreshold)
+            (
+              corner.pass2Label,
+              corner.pass2Label == 'hollow_erode' ? corner.pass2 : corner.pass1,
+            ),
+        ];
+
+        for (final (label, payload) in candidates) {
+          ocrPasses += 1;
+          final blocks = await paddleEngine.recognizeText(payload);
+          final joined = blocks.map((b) => b.text).join(' ').trim();
+          roiTexts['paddle_$cornerName($label)'] =
+              blocks.map((b) => b.text).join(' | ');
+          for (final b in blocks) {
+            rawLines.add(b.text);
+          }
+
+          final candidateNumber = CollectorNumberParser.parse(joined);
+          final meta = CollectorNumberParser.parseBottomMetadata(joined);
+
+          if (candidateNumber != null) {
+            paddleFoundNumber = true;
+            if (numberMatch == null || forcePaddleForBottom) {
+              numberMatch = candidateNumber;
+              numberSource = paddleSourceTag;
+              activePass = 'paddle_$cornerName($label)';
+            }
+            if (candidateNumber.setCodeHint != null &&
+                (setCode == null || forcePaddleForBottom)) {
+              setCode = candidateNumber.setCodeHint;
+              setCodeSource = paddleSourceTag;
+            }
+            if (candidateNumber.regulationMarkHint != null &&
+                (regMark == null || forcePaddleForBottom)) {
+              regMark = candidateNumber.regulationMarkHint;
+              regMarkSource = paddleSourceTag;
+            }
+          }
+          if (meta.setCode != null &&
+              (setCode == null ||
+                  (forcePaddleForBottom && candidateNumber != null))) {
+            setCode = meta.setCode;
+            setCodeSource = paddleSourceTag;
+          }
+          if (meta.regulationMark != null &&
+              (regMark == null ||
+                  (forcePaddleForBottom && candidateNumber != null))) {
+            regMark = meta.regulationMark;
+            regMarkSource = paddleSourceTag;
+          }
+          if (paddleFoundNumber) {
+            break;
+          }
+        }
+      }
+
+      await runPaddleCorner('bottomLeft', blCorner);
+      if (!paddleFoundNumber) {
+        await runPaddleCorner('bottomRight', brCorner);
+      }
+
+      paddleWatch.stop();
+      paddleOcrMs = paddleWatch.elapsedMilliseconds;
+    }
+
     totalWatch.stop();
     final totalMs = totalWatch.elapsedMilliseconds;
 
@@ -232,6 +319,7 @@ class CardScanPipeline {
       cardAutoCropped: preprocessed.cardAutoCropped,
       prepMs: prepMs,
       ocrMs: ocrMs,
+      paddleOcrMs: paddleOcrMs,
       totalMs: totalMs,
       ocrPassesUsed: ocrPasses,
     );
@@ -278,6 +366,7 @@ class CardScanPipeline {
         roiOcrTexts: roiTexts,
         prepMs: prepMs,
         ocrMs: ocrMs,
+        paddleOcrMs: paddleOcrMs,
         ocrPasses: ocrPasses,
         totalMs: totalMs,
         statusNote:
@@ -290,6 +379,7 @@ class CardScanPipeline {
     required PreprocessedPhotoResult preprocessed,
     required int prepMs,
     required Stopwatch totalWatch,
+    required bool forcePaddleForBottom,
   }) async {
     final triPass = preprocessed.slabLabelTriPass!;
     final ocrWatch = Stopwatch()..start();
@@ -352,46 +442,140 @@ class CardScanPipeline {
 
     ocrWatch.stop();
     final ocrMs = ocrWatch.elapsedMilliseconds;
+
+    var grader = bestSlabData.grader;
+    var grade = bestSlabData.grade;
+    var cardName = bestSlabData.cardName;
+    var collectorNumber = bestSlabData.collectorNumber;
+    var releaseYear = bestSlabData.releaseYear;
+    var setLine = bestSlabData.setLine;
+    var certNumber = bestSlabData.certNumber;
+    final certFromBarcode = bestSlabData.certFromBarcode;
+
+    var graderSource = grader != null ? bestSource : null;
+    var gradeSource = grade != null ? bestSource : null;
+    var cardNameSource = cardName != null ? bestSource : null;
+    var collectorNumberSource = collectorNumber != null ? bestSource : null;
+    var setCodeSource = collectorNumber?.setCodeHint != null ? bestSource : null;
+    var certSource = certFromBarcode
+        ? 'barcode'
+        : (certNumber != null ? bestSource : null);
+
+    var paddleOcrMs = 0;
+    final paddleEngine = _paddleVisionEngine;
+    final missingGradedFields = grader == null || grade == null || cardName == null;
+    if (paddleEngine != null && (missingGradedFields || forcePaddleForBottom)) {
+      final paddleWatch = Stopwatch()..start();
+      ocrPasses += 1;
+      final paddleRawBlocks = await paddleEngine.recognizeText(triPass.rawGray);
+      roiTexts['slabLabel(paddle_raw)'] =
+          paddleRawBlocks.map((b) => b.text).join(' | ');
+      for (final b in paddleRawBlocks) {
+        rawLines.add(b.text);
+      }
+
+      var paddleData = SlabLabelParser.parseBlocks(
+        paddleRawBlocks,
+        barcodeValue: primaryBarcode,
+      );
+      var paddlePass = 'paddle_raw';
+
+      final paddleMissing = paddleData.grader == null ||
+          paddleData.grade == null ||
+          paddleData.cardName == null;
+      if (paddleMissing &&
+          triPass.meanLuminance < kDarkRoiMeanLuminanceThreshold) {
+        ocrPasses += 1;
+        final paddleInvBlocks =
+            await paddleEngine.recognizeText(triPass.inverted);
+        roiTexts['slabLabel(paddle_inv)'] =
+            paddleInvBlocks.map((b) => b.text).join(' | ');
+        for (final b in paddleInvBlocks) {
+          rawLines.add(b.text);
+        }
+        final invData = SlabLabelParser.parseBlocks(
+          paddleInvBlocks,
+          barcodeValue: primaryBarcode,
+        );
+        if (_slabCompleteness(invData) > _slabCompleteness(paddleData)) {
+          paddleData = invData;
+          paddlePass = 'paddle_inverted';
+        }
+      }
+
+      paddleWatch.stop();
+      paddleOcrMs = paddleWatch.elapsedMilliseconds;
+      activePass = paddlePass;
+
+      bool shouldAdopt(Object? paddleVal, Object? mlkitVal) =>
+          paddleVal != null && (mlkitVal == null || forcePaddleForBottom);
+
+      if (shouldAdopt(paddleData.grader, grader)) {
+        grader = paddleData.grader;
+        graderSource = paddleSourceTag;
+      }
+      if (shouldAdopt(paddleData.grade, grade)) {
+        grade = paddleData.grade;
+        gradeSource = paddleSourceTag;
+      }
+      if (shouldAdopt(paddleData.cardName, cardName)) {
+        cardName = paddleData.cardName;
+        cardNameSource = paddleSourceTag;
+      }
+      if (shouldAdopt(paddleData.collectorNumber, collectorNumber)) {
+        collectorNumber = paddleData.collectorNumber;
+        collectorNumberSource = paddleSourceTag;
+        setCodeSource = paddleData.collectorNumber?.setCodeHint != null
+            ? paddleSourceTag
+            : null;
+      }
+      if (shouldAdopt(paddleData.releaseYear, releaseYear)) {
+        releaseYear = paddleData.releaseYear;
+      }
+      if (shouldAdopt(paddleData.setLine, setLine)) {
+        setLine = paddleData.setLine;
+      }
+      // Preserve ML Kit barcode certNumber priority unconditionally.
+      if (!certFromBarcode && shouldAdopt(paddleData.certNumber, certNumber)) {
+        certNumber = paddleData.certNumber;
+        certSource = paddleSourceTag;
+      }
+    }
+
     totalWatch.stop();
     final totalMs = totalWatch.elapsedMilliseconds;
 
-    final certSource = bestSlabData.certFromBarcode
-        ? 'barcode'
-        : (bestSlabData.certNumber != null ? bestSource : null);
-
     final extracted = ExtractedFieldsPayload(
       cardName: ExtractedField<String>(
-        value: bestSlabData.cardName,
-        source: bestSlabData.cardName != null ? bestSource : null,
+        value: cardName,
+        source: cardNameSource,
       ),
       collectorNumber: ExtractedField<String>(
-        value: bestSlabData.collectorNumber?.formatted,
-        source: bestSlabData.collectorNumber != null ? bestSource : null,
+        value: collectorNumber?.formatted,
+        source: collectorNumberSource,
       ),
       setCode: ExtractedField<String>(
-        value: bestSlabData.collectorNumber?.setCodeHint,
-        source: bestSlabData.collectorNumber?.setCodeHint != null
-            ? bestSource
-            : null,
+        value: collectorNumber?.setCodeHint,
+        source: setCodeSource,
       ),
     );
 
     final gradedData = GradedExtractionData(
       grader: ExtractedField<String>(
-        value: bestSlabData.grader,
-        source: bestSlabData.grader != null ? bestSource : null,
+        value: grader,
+        source: graderSource,
       ),
       grade: ExtractedField<String>(
-        value: bestSlabData.grade,
-        source: bestSlabData.grade != null ? bestSource : null,
+        value: grade,
+        source: gradeSource,
       ),
       certNumber: ExtractedField<String>(
-        value: bestSlabData.certNumber,
+        value: certNumber,
         source: certSource,
       ),
-      certFromBarcode: bestSlabData.certFromBarcode,
-      releaseYear: bestSlabData.releaseYear,
-      setLine: bestSlabData.setLine,
+      certFromBarcode: certFromBarcode,
+      releaseYear: releaseYear,
+      setLine: setLine,
     );
 
     final readyForValidation = gradedData.grader.hasValue &&
@@ -408,6 +592,7 @@ class CardScanPipeline {
       cardAutoCropped: preprocessed.cardAutoCropped,
       prepMs: prepMs,
       ocrMs: ocrMs,
+      paddleOcrMs: paddleOcrMs,
       totalMs: totalMs,
       ocrPassesUsed: ocrPasses,
     );
@@ -436,16 +621,17 @@ class CardScanPipeline {
         hasGlare: preprocessed.hasGlare,
         cardAutoCropped: preprocessed.cardAutoCropped,
         activeBottomPass: activePass,
-        parsedName: bestSlabData.cardName,
-        parsedNumber: bestSlabData.collectorNumber?.formatted,
+        parsedName: cardName,
+        parsedNumber: collectorNumber?.formatted,
         roiOcrTexts: roiTexts,
         detectedBarcodes: barcodes,
         prepMs: prepMs,
         ocrMs: ocrMs,
+        paddleOcrMs: paddleOcrMs,
         ocrPasses: ocrPasses,
         totalMs: totalMs,
         statusNote:
-            'Grader=${bestSlabData.grader ?? "?"} Grade=${bestSlabData.grade ?? "?"} Cert=${bestSlabData.certNumber ?? "?"}',
+            'Grader=${grader ?? "?"} Grade=${grade ?? "?"} Cert=${certNumber ?? "?"}',
       ),
     );
   }

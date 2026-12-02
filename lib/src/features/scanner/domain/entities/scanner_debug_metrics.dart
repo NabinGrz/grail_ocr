@@ -12,6 +12,7 @@ class ScannerDebugMetrics {
     this.detectedBarcodes = const [],
     this.prepMs = 0,
     this.ocrMs = 0,
+    this.paddleOcrMs = 0,
     this.ocrPasses = 0,
     this.totalMs = 0,
     this.statusNote = 'Ready',
@@ -29,6 +30,7 @@ class ScannerDebugMetrics {
   final List<String> detectedBarcodes;
   final int prepMs;
   final int ocrMs;
+  final int paddleOcrMs;
   final int ocrPasses;
   final int totalMs;
   final String statusNote;

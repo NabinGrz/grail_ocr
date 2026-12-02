@@ -74,6 +74,10 @@ class ScannerCubit extends Cubit<ScannerState> {
     );
   }
 
+  void toggleForcePaddleForBottom() {
+    emit(state.copyWith(forcePaddleForBottom: !state.forcePaddleForBottom));
+  }
+
   void selectFinish(CardFinish finish) {
     emit(state.copyWith(selectedFinish: finish));
   }
@@ -143,6 +147,7 @@ class ScannerCubit extends Cubit<ScannerState> {
           ),
           mode: state.mode,
           sensorOrientation: sensorOrientation,
+          forcePaddleForBottom: state.forcePaddleForBottom,
         ),
       );
 

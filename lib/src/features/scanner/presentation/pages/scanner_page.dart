@@ -391,7 +391,10 @@ class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
                               metrics: state.debugMetrics,
                               hasDebugSnapshots: state.hasDebugSnapshots,
                               savedDebugRoisPath: state.savedDebugRoisPath,
+                              forcePaddleForBottom: state.forcePaddleForBottom,
                               onSaveDebugRois: cubit.saveDebugRois,
+                              onToggleForcePaddle:
+                                  cubit.toggleForcePaddleForBottom,
                             ),
                           ),
                       ],

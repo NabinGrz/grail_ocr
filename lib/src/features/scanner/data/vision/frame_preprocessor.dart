@@ -65,6 +65,7 @@ class CornerTriPassPayload {
     required this.pass3Label,
     required this.meanLuminance,
     required this.isDark,
+    this.raw,
   });
 
   final VisionImagePayload pass1;
@@ -75,6 +76,7 @@ class CornerTriPassPayload {
   final String pass3Label;
   final double meanLuminance;
   final bool isDark;
+  final VisionImagePayload? raw;
 }
 
 class CroppedCardSnapshot {
@@ -100,6 +102,7 @@ class CapturedPhotoInput {
     this.sensorOrientation = 90,
     this.sharpnessThreshold = kDefaultSharpnessThreshold,
     this.glareThreshold = kDefaultGlareThreshold,
+    this.forcePaddleForBottom = false,
   }) : assert(
          photoPath != null || jpegBytes != null,
          'Either photoPath or jpegBytes must be provided.',
@@ -114,6 +117,7 @@ class CapturedPhotoInput {
   final int sensorOrientation;
   final double sharpnessThreshold;
   final double glareThreshold;
+  final bool forcePaddleForBottom;
 }
 
 class PreprocessedPhotoResult {
@@ -755,6 +759,8 @@ CornerTriPassPayload _buildCornerTriPassPayload(cv.Mat cornerCrop) {
     inverted = cv.bitwiseNOT(padded);
     final invertedPayload = _matToPayload(inverted);
 
+    final rawPayload = _matToPayload(padded);
+
     final isDark = meanLuminance < kDarkCornerLuminanceThreshold;
     if (isDark) {
       // Hollow-font thickener for dark foils (e.g. TG29/TG30):
@@ -774,10 +780,10 @@ CornerTriPassPayload _buildCornerTriPassPayload(cv.Mat cornerCrop) {
         pass3Label: 'clahe_raw',
         meanLuminance: meanLuminance,
         isDark: true,
+        raw: rawPayload,
       );
     }
 
-    final rawPayload = _matToPayload(padded);
     return CornerTriPassPayload(
       pass1: rawPayload,
       pass2: claheRawPayload,
@@ -787,6 +793,7 @@ CornerTriPassPayload _buildCornerTriPassPayload(cv.Mat cornerCrop) {
       pass3Label: 'inverted',
       meanLuminance: meanLuminance,
       isDark: false,
+      raw: rawPayload,
     );
   } finally {
     unsharpRaw?.dispose();

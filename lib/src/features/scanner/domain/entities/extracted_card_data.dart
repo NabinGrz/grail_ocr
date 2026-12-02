@@ -42,6 +42,7 @@ class CaptureMetrics {
     this.cardAutoCropped = false,
     this.prepMs = 0,
     this.ocrMs = 0,
+    this.paddleOcrMs = 0,
     this.totalMs = 0,
     this.ocrPassesUsed = 0,
   });
@@ -53,6 +54,7 @@ class CaptureMetrics {
   final bool cardAutoCropped;
   final int prepMs;
   final int ocrMs;
+  final int paddleOcrMs;
   final int totalMs;
   final int ocrPassesUsed;
 
@@ -64,6 +66,7 @@ class CaptureMetrics {
         'cardAutoCropped': cardAutoCropped,
         'prepMs': prepMs,
         'ocrMs': ocrMs,
+        'paddleOcrMs': paddleOcrMs,
         'totalMs': totalMs,
         'ocrPassesUsed': ocrPassesUsed,
       };

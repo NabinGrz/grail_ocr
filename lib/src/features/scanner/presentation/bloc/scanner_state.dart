@@ -9,6 +9,7 @@ class ScannerState {
     this.isCameraReady = false,
     this.isFlashOn = false,
     this.showDebugOverlay = false,
+    this.forcePaddleForBottom = false,
     this.isCapturing = false,
     this.debugMetrics = const ScannerDebugMetrics(),
     this.capturedData,
@@ -23,6 +24,7 @@ class ScannerState {
   final bool isCameraReady;
   final bool isFlashOn;
   final bool showDebugOverlay;
+  final bool forcePaddleForBottom;
   final bool isCapturing;
   final ScannerDebugMetrics debugMetrics;
   final ExtractedCardData? capturedData;
@@ -39,6 +41,7 @@ class ScannerState {
     bool? isCameraReady,
     bool? isFlashOn,
     bool? showDebugOverlay,
+    bool? forcePaddleForBottom,
     bool? isCapturing,
     ScannerDebugMetrics? debugMetrics,
     ExtractedCardData? capturedData,
@@ -57,6 +60,7 @@ class ScannerState {
       isCameraReady: isCameraReady ?? this.isCameraReady,
       isFlashOn: isFlashOn ?? this.isFlashOn,
       showDebugOverlay: showDebugOverlay ?? this.showDebugOverlay,
+      forcePaddleForBottom: forcePaddleForBottom ?? this.forcePaddleForBottom,
       isCapturing: isCapturing ?? this.isCapturing,
       debugMetrics: debugMetrics ?? this.debugMetrics,
       capturedData:

@@ -561,6 +561,7 @@ class _EditableField extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isManual = source == 'manual_edit';
+    final isPaddle = source == 'paddle_onnx';
     return TextFormField(
       controller: controller,
       keyboardType: keyboardType,
@@ -571,11 +572,31 @@ class _EditableField extends StatelessWidget {
         fontWeight: FontWeight.w600,
       ),
       decoration: InputDecoration(
-        labelText: isManual ? '$label (edited)' : label,
-        labelStyle: TextStyle(
-          color: isManual ? Colors.amberAccent : Colors.white60,
-          fontSize: 11,
-        ),
+        label: isPaddle
+            ? Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      label,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.cyanAccent,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  const _LocalAiBadge(),
+                ],
+              )
+            : Text(
+                isManual ? '$label (edited)' : label,
+                style: TextStyle(
+                  color: isManual ? Colors.amberAccent : Colors.white60,
+                  fontSize: 11,
+                ),
+              ),
         isDense: true,
         filled: true,
         fillColor: const Color(0xFF222730),
@@ -589,7 +610,9 @@ class _EditableField extends StatelessWidget {
           borderSide: BorderSide(
             color: isManual
                 ? Colors.amberAccent.withValues(alpha: 0.6)
-                : Colors.white12,
+                : isPaddle
+                    ? Colors.cyanAccent.withValues(alpha: 0.5)
+                    : Colors.white12,
           ),
         ),
         focusedBorder: OutlineInputBorder(
@@ -598,6 +621,33 @@ class _EditableField extends StatelessWidget {
         ),
       ),
       onChanged: onChanged,
+    );
+  }
+}
+
+class _LocalAiBadge extends StatelessWidget {
+  const _LocalAiBadge();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      decoration: BoxDecoration(
+        color: Colors.cyanAccent.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(
+          color: Colors.cyanAccent.withValues(alpha: 0.5),
+          width: 0.7,
+        ),
+      ),
+      child: const Text(
+        'Local AI',
+        style: TextStyle(
+          color: Colors.cyanAccent,
+          fontSize: 9,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
     );
   }
 }
