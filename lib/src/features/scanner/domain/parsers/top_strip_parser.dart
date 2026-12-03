@@ -60,7 +60,7 @@ class TopStripParser {
   );
 
   static final RegExp _knockedOutSentencePattern = RegExp(
-    r'When\s+(?:your|yur)\s+Pok[eé]m[oa]n(?:-EX|(?:\s+)(VSTAR|VMAX|EX|eX|ex|CX|@X|€X|V))\s+is\s+\S*(?:nocked|ocked|acked|KO)',
+    r'When\s+(?:your|yur)\s+P[oe]k[eé]m[oa]n(?:-EX|(?:\s+)(VSTAR|VMAX|EX|eX|ex|CX|@X|€X|V))\s*(?:is|&)\s+\S*(?:nocked|ocked|acked|KO)',
   );
 
   /// Returns whether [name] already ends with a Pokémon card-type suffix.
@@ -212,11 +212,21 @@ class TopStripParser {
       addRepairs(parsedExplicit.repairs);
     }
 
-    // 2. Scan name candidates in reading order so stage badges stay paired with
+    // 2. Pre-detect TAG TEAM badge anywhere in the left/top zone because
+    //    it often sits below the card name line (`top=0.67` > `top=0.38`).
+    var hasTagTeamBadge = false;
+    for (final block in nameCandidates) {
+      final normalized = block.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (_isTagTeamBadge(normalized)) {
+        hasTagTeamBadge = true;
+        break;
+      }
+    }
+
+    // 3. Scan name candidates in reading order so stage badges stay paired with
     //    their following name block (`8ASI` -> `C SkuntankV`) and ignore headers.
     OcrTextBlock? bestNameBlock;
     String? bestCleanedName;
-    var hasTagTeamBadge = false;
     var prevWasStageBadge = false;
 
     for (final block in nameCandidates) {
@@ -226,7 +236,6 @@ class TopStripParser {
       }
 
       if (_isTagTeamBadge(rawText)) {
-        hasTagTeamBadge = true;
         prevWasStageBadge = false;
         continue;
       }
@@ -239,6 +248,18 @@ class TopStripParser {
       if (_isIgnoredHeaderBlock(rawText)) {
         prevWasStageBadge = false;
         continue;
+      }
+
+      // Skip right-side HP blocks that overlap the `0.65..0.70` boundary
+      // (`WP 280 4` at `left=0.67`), which would otherwise outscore the name on height.
+      if (block.left >= 0.60 &&
+          HpParser.parse(rawText, allowBareNumber: true) != null) {
+        final stripped = HpParser.stripAndParseTrailingHp(rawText);
+        if (stripped.cleanedText.isEmpty ||
+            !RegExp(r'[A-Za-z]{3,}').hasMatch(stripped.cleanedText)) {
+          prevWasStageBadge = false;
+          continue;
+        }
       }
 
       final strippedHp = HpParser.stripAndParseTrailingHp(rawText);
@@ -275,7 +296,11 @@ class TopStripParser {
         continue;
       }
 
-      final normalized = _normalizeCardName(cleaned, addRepairs);
+      final normalized = _normalizeCardName(
+        cleaned,
+        addRepairs,
+        isTagTeam: hasTagTeamBadge,
+      );
       if (normalized.isEmpty || RegExp(r'^\d+$').hasMatch(normalized)) {
         continue;
       }
@@ -341,14 +366,20 @@ class TopStripParser {
     final cleaned = _stripEdgePunctuation(rawToken);
     if (cleaned.length >= 5 && cleaned.length <= 7) {
       final last = cleaned[cleaned.length - 1];
+      final prefix = cleaned.substring(0, cleaned.length - 1);
       if (last == '1' ||
           last == '2' ||
           last == 'I' ||
           last == 'l' ||
           last == '|') {
-        if (_isStageStemToken(cleaned.substring(0, cleaned.length - 1))) {
+        if (_isStageStemToken(prefix)) {
           return true;
         }
+      } else if ((last == 'D' || last == 'U') &&
+          cleaned.length == 6 &&
+          _ocrLettersUpper(prefix).startsWith('ST') &&
+          _isStageStemToken(prefix)) {
+        return true;
       }
     }
     return false;
@@ -437,25 +468,34 @@ class TopStripParser {
 
   static String _normalizeCardName(
     String name,
-    void Function(Iterable<String>) addRepairs,
-  ) {
+    void Function(Iterable<String>) addRepairs, {
+    bool isTagTeam = false,
+  }) {
     var result = name.replaceAll(RegExp(r'\s*&\s*'), ' & ').trim();
 
     final fixedAlolan = result.replaceAllMapped(
-      RegExp(r'\blolan\b'),
-      (_) => 'Alolan',
+      RegExp(r'(^|\s)(?:lolan|Aolan)(?=[A-Z\s]|$)'),
+      (m) => '${m.group(1)}Alolan ',
     );
     if (fixedAlolan != result) {
-      result = fixedAlolan;
+      result = fixedAlolan.replaceAll(RegExp(r'\s+'), ' ').trim();
       addRepairs(const ['alolan_ocr_repair']);
     }
 
-    final exMatch =
-        _fusedExVariantsPattern.firstMatch(result) ??
-        _fusedSingleXPattern.firstMatch(result);
-    if (exMatch != null) {
-      result = '${exMatch.group(1)!} ex';
+    final exVariantMatch = _fusedExVariantsPattern.firstMatch(result);
+    final singleXMatch =
+        exVariantMatch == null ? _fusedSingleXPattern.firstMatch(result) : null;
+    if (exVariantMatch != null) {
+      result = '${exVariantMatch.group(1)!} ex';
       addRepairs(const ['fused_ex_suffix']);
+    } else if (singleXMatch != null) {
+      if (isTagTeam) {
+        result = '${singleXMatch.group(1)!}-GX';
+        addRepairs(const ['fused_card_suffix', 'inferred_tag_team_gx']);
+      } else {
+        result = '${singleXMatch.group(1)!} ex';
+        addRepairs(const ['fused_ex_suffix']);
+      }
     } else {
       final vMatch = _fusedUpperSuffixPattern.firstMatch(result);
       if (vMatch != null) {

@@ -468,9 +468,16 @@ class CollectorNumberParser {
       var numDigits = fixOcrDigits(numRaw);
       final denDigits = fixOcrDigits(denRaw);
       final den = int.tryParse(denDigits);
-      if (numDigits.isNotEmpty && den != null && den > 0) {
+      if (numDigits.isNotEmpty && den != null && den >= 1 && den <= 450) {
         final junkRepair = _repairFusedLeadingJunkNum(numDigits, den);
         numDigits = junkRepair.numDigits;
+        final numVal = int.tryParse(numDigits);
+        if (numVal == null ||
+            numVal < 1 ||
+            numVal > 450 ||
+            numVal > den + 150) {
+          continue;
+        }
         final repairs = <String>[
           if (prepared.fusedRegulationMark != null) 'fused_reg_mark',
           if (junkRepair.repaired) 'fused_leading_junk',

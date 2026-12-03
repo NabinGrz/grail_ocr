@@ -24,11 +24,11 @@ class PixelRect {
   final int height;
 
   Map<String, int> toJson() => {
-        'x': x,
-        'y': y,
-        'width': width,
-        'height': height,
-      };
+    'x': x,
+    'y': y,
+    'width': width,
+    'height': height,
+  };
 }
 
 class PreprocessDebugGeometry {
@@ -309,15 +309,17 @@ class FramePreprocessor {
         final out = <String, Uint8List>{};
         String nameFor(String roiName, {String ext = 'png'}) =>
             (filenamePrefix == null || filenamePrefix.isEmpty)
-                ? '$roiName.$ext'
-                : '${filenamePrefix}_$roiName.$ext';
+            ? '$roiName.$ext'
+            : '${filenamePrefix}_$roiName.$ext';
 
         String passName(String base, int passNum, String? label) {
           if (!includePassLabels) {
             return '${base}_pass$passNum';
           }
-          final cleanLabel =
-              (label ?? '').replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
+          final cleanLabel = (label ?? '').replaceAll(
+            RegExp(r'[^a-zA-Z0-9_-]'),
+            '',
+          );
           final suffix = cleanLabel.isEmpty ? '' : '_$cleanLabel';
           return '${base}_pass$passNum$suffix';
         }
@@ -356,12 +358,7 @@ class FramePreprocessor {
                 );
                 final color =
                     palette[entry.key] ?? cv.Scalar(255, 255, 255, 255);
-                _drawLabeledRect(
-                  annotatedCard,
-                  scaledRect,
-                  entry.key,
-                  color,
-                );
+                _drawLabeledRect(annotatedCard, scaledRect, entry.key, color);
               }
               out[nameFor('debug_cropped_rois')] = _encodePng(annotatedCard);
             } finally {
@@ -386,11 +383,12 @@ class FramePreprocessor {
                   (!previewIsPortrait &&
                       !decodedIsLandscape &&
                       decodedRaw.rows > decodedRaw.cols);
-              final uprightRaw =
-                  needsRotation && (sensorOrientation % 360) != 0
-                      ? (rotatedRaw =
-                          _rotateToUpright(decodedRaw, sensorOrientation))
-                      : decodedRaw;
+              final uprightRaw = needsRotation && (sensorOrientation % 360) != 0
+                  ? (rotatedRaw = _rotateToUpright(
+                      decodedRaw,
+                      sensorOrientation,
+                    ))
+                  : decodedRaw;
               final annotatedFrame = uprightRaw.clone();
               try {
                 _drawLabeledRect(
@@ -465,10 +463,7 @@ class FramePreprocessor {
                   );
                   final contourOverlay = analysis.small.clone();
                   try {
-                    _drawSearchContoursOverlay(
-                      contourOverlay,
-                      analysis,
-                    );
+                    _drawSearchContoursOverlay(contourOverlay, analysis);
                     out[nameFor('debug_search_contours')] = _encodePng(
                       contourOverlay,
                     );
@@ -550,8 +545,7 @@ class FramePreprocessor {
             passName(brBase, 3, bottomRightCorner?.pass3Label),
             bottomRightCorner?.pass3,
           );
-          final stripBase =
-              includePassLabels ? 'bottomStrip' : 'bottom_strip';
+          final stripBase = includePassLabels ? 'bottomStrip' : 'bottom_strip';
           encodeGray('${stripBase}_raw', roiTriPass?.rawGray);
           encodeGray('${stripBase}_clahe', roiTriPass?.clahe);
           encodeGray('${stripBase}_inverted', roiTriPass?.inverted);
@@ -669,8 +663,7 @@ class FramePreprocessor {
     final sensorOrientation =
         (meta['sensorOrientation'] as num?)?.toInt() ?? 90;
     final guideMap = meta['guideRect'] as Map<String, Object?>? ?? const {};
-    final normMap =
-        guideMap['normalized'] as Map<String, Object?>? ?? const {};
+    final normMap = guideMap['normalized'] as Map<String, Object?>? ?? const {};
     return CapturedPhotoInput(
       photoPath: rawJpegPath,
       outputDirectoryPath: outputDirectoryPath,
@@ -826,8 +819,8 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
 
     // Raw mode: topStrip + dedicated high-zoom corners + last-resort wide bottomStrip
     final topRect = _percentRect(grayCard, 0.02, 0.00, 0.98, 0.20);
-    final blRect = _percentRect(grayCard, 0.02, 0.87, 0.50, 0.98);
-    final brRect = _percentRect(grayCard, 0.50, 0.87, 0.98, 0.98);
+    final blRect = _percentRect(grayCard, 0.02, 0.85, 0.50, 0.98);
+    final brRect = _percentRect(grayCard, 0.50, 0.84, 0.98, 0.98);
 
     final topCrop = grayCard.region(topRect);
     final blCrop = grayCard.region(blRect);
@@ -1299,8 +1292,8 @@ void _drawSearchContoursOverlay(
     final color = diag.accepted
         ? cv.Scalar(0, 255, 0, 255)
         : (i < rejectedPalette.length
-            ? rejectedPalette[i]
-            : cv.Scalar(180, 180, 180, 255));
+              ? rejectedPalette[i]
+              : cv.Scalar(180, 180, 180, 255));
     cv.drawContours(
       contourOverlay,
       analysis.contours,
@@ -1360,10 +1353,7 @@ _AutoCropOutcome _detectCardBoundaryOrFallback({
   final fallbackPixelRect = _cvToPixelRect(fallbackRect);
 
   final searchMat = upright.region(searchRect);
-  final analysis = _inspectSearchContours(
-    searchMat: searchMat,
-    mode: mode,
-  );
+  final analysis = _inspectSearchContours(searchMat: searchMat, mode: mode);
 
   try {
     final topCandidates = analysis.evaluated
@@ -1425,10 +1415,9 @@ _AutoCropOutcome _detectCardBoundaryOrFallback({
         ? analysis.evaluated.first.diag
         : null;
     final fallbackReason = largestRejected?.reason ?? 'no_contours';
-    final fallbackAspect =
-        fallbackReason == 'aspect_out_of_range'
-            ? largestRejected?.aspectRatio
-            : null;
+    final fallbackAspect = fallbackReason == 'aspect_out_of_range'
+        ? largestRejected?.aspectRatio
+        : null;
 
     return _AutoCropOutcome(
       cardMat: upright.region(fallbackRect),
@@ -1847,26 +1836,13 @@ cv.Rect _percentRect(
   return cv.Rect(x, y, right - x, bottom - y);
 }
 
-PixelRect _cvToPixelRect(cv.Rect rect) => PixelRect(
-  x: rect.x,
-  y: rect.y,
-  width: rect.width,
-  height: rect.height,
-);
+PixelRect _cvToPixelRect(cv.Rect rect) =>
+    PixelRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height);
 
-cv.Rect _pixelToCvRect(PixelRect rect) => cv.Rect(
-  rect.x,
-  rect.y,
-  rect.width,
-  rect.height,
-);
+cv.Rect _pixelToCvRect(PixelRect rect) =>
+    cv.Rect(rect.x, rect.y, rect.width, rect.height);
 
-void _drawLabeledRect(
-  cv.Mat img,
-  cv.Rect rect,
-  String label,
-  cv.Scalar color,
-) {
+void _drawLabeledRect(cv.Mat img, cv.Rect rect, String label, cv.Scalar color) {
   cv.rectangle(img, rect, color, thickness: 2);
   final labelX = rect.x.clamp(2, math.max(2, img.cols - 80)).toInt();
   final labelY = rect.y > 22

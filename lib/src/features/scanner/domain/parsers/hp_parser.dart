@@ -4,7 +4,7 @@ class HpParser {
   const HpParser._();
 
   static final RegExp _hpPrefixPattern = RegExp(
-    r'\bHP\s*-?([0-9ODQIL|SBZG]{2,4})\b',
+    r'(?:\bHP\s*-?([0-9ODQIL|SBZG]{2,4})|(?:\b(?:WP|P)|N\.)\s*-?([0-9ODQIL|SBZG]{3,4}))\b',
     caseSensitive: false,
   );
 
@@ -19,12 +19,12 @@ class HpParser {
   );
 
   static final RegExp _trailingExplicitHpPattern = RegExp(
-    r'\s+(?:HP\s*-?([0-9ODQIL|SBZG]{2,4})|([0-9ODQIL|SBZG]{2,4})\s*HP)\s*$',
+    r'(?:^|\s+)(?:HP\s*-?([0-9ODQIL|SBZG]{2,4})(?:\s+\d)?|(?:WP|P)\s*-?([0-9ODQIL|SBZG]{3,4})(?:\s+\d)?|([0-9ODQIL|SBZG]{2,4})\s*HP)\s*$',
     caseSensitive: false,
   );
 
   static final RegExp _trailingBareHpPattern = RegExp(
-    r'\s+-?([0-9ODQIL|SBZG]{2,4})\s*$',
+    r'(?:^|\s+)-?([0-9ODQIL|SBZG]{2,4})(?:\s+\d)?\s*$',
     caseSensitive: false,
   );
 
@@ -61,7 +61,8 @@ class HpParser {
 
     for (final pattern in patterns) {
       for (final match in pattern.allMatches(rawText)) {
-        final rawGroup = match.group(1)!;
+        final rawGroup = (match.group(1) ??
+            (match.groupCount >= 2 ? match.group(2) : null))!;
         final parsed = _parseDigitsCandidate(rawGroup);
         if (parsed != null) {
           return parsed;
@@ -82,7 +83,9 @@ class HpParser {
 
     final explicitMatch = _trailingExplicitHpPattern.firstMatch(trimmed);
     if (explicitMatch != null) {
-      final rawToken = (explicitMatch.group(1) ?? explicitMatch.group(2))!;
+      final rawToken = (explicitMatch.group(1) ??
+          explicitMatch.group(2) ??
+          explicitMatch.group(3))!;
       final parsed = _parseDigitsCandidate(rawToken);
       if (parsed != null && parsed.hp != null) {
         final cleaned = trimmed.substring(0, explicitMatch.start).trim();
@@ -130,10 +133,16 @@ class HpParser {
       }
       return null;
     }
-    if (digits.length == 4 && digits.endsWith('0')) {
+    if (digits.length == 4) {
       final prefixHp = int.tryParse(digits.substring(0, 3));
-      if (prefixHp != null && prefixHp >= 100 && prefixHp <= 400 && prefixHp % 10 == 0) {
-        return (hp: prefixHp, repairs: const ['hp_trailing_symbol_zero']);
+      if (prefixHp != null &&
+          prefixHp >= 100 &&
+          prefixHp <= 400 &&
+          prefixHp % 10 == 0) {
+        final repair = digits.endsWith('0')
+            ? 'hp_trailing_symbol_zero'
+            : 'hp_trailing_symbol_digit';
+        return (hp: prefixHp, repairs: [repair]);
       }
     }
     return null;

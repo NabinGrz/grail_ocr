@@ -56,6 +56,11 @@ class CardScanPipeline {
 
   static const String paddleSourceTag = 'paddle_onnx';
 
+  static final RegExp _partialRuleBoxCuePattern = RegExp(
+    r'\b(?:knocked|knecked|oppone\w*|oppan\w*|apponent|opponent|prize|prise|rule)\b',
+    caseSensitive: false,
+  );
+
   final FramePreprocessor _preprocessor;
   final OnDeviceVisionEngine _visionEngine;
   final OnDeviceVisionEngine? _paddleVisionEngine;
@@ -256,6 +261,47 @@ class CardScanPipeline {
         absorbBottomPass(roiKey: roiKey, passLabel: label, blocks: blocks);
         if (numberMatch != null) {
           break;
+        }
+      }
+    }
+
+    // Rule-box suffix rescue: if topStrip dropped a foil suffix (e.g. V/ex)
+    // and bottomLeft stopped early with only a partial rule-box snippet
+    // ("your oppone", "is Knocked"), run wide bottomStrip(raw) so rule text is intact.
+    if (topData.cardName != null &&
+        topData.hp != null &&
+        !TopStripParser.hasCardTypeSuffix(topData.cardName!) &&
+        wideTriPass != null &&
+        !passSequence.contains('bottomStrip(raw)')) {
+      final currentBottomTexts = roiTexts.entries
+          .where((e) => e.key != 'topStrip')
+          .map((e) => e.value)
+          .toList(growable: false);
+      final alreadyInferred = TopStripParser.inferSuffixFromBottomTexts(
+        topData.cardName!,
+        currentBottomTexts,
+      );
+      if (alreadyInferred == null &&
+          currentBottomTexts.any(_partialRuleBoxCuePattern.hasMatch)) {
+        final suffixPasses = <(String roiKey, String label, VisionImagePayload img)>[
+          ('bottomStrip(raw)', 'raw', wideTriPass.rawGray),
+          ('bottomStrip(clahe)', 'clahe', wideTriPass.clahe),
+        ];
+        for (final (roiKey, label, img) in suffixPasses) {
+          if (passSequence.contains(roiKey)) {
+            continue;
+          }
+          ocrPasses += 1;
+          passSequence.add(roiKey);
+          final blocks = await _visionEngine.recognizeText(img);
+          absorbBottomPass(roiKey: roiKey, passLabel: label, blocks: blocks);
+          final rescued = TopStripParser.inferSuffixFromBottomTexts(
+            topData.cardName!,
+            [roiTexts[roiKey] ?? ''],
+          );
+          if (rescued != null) {
+            break;
+          }
         }
       }
     }
