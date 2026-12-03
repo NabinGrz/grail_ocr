@@ -4,17 +4,32 @@ class HpParser {
   const HpParser._();
 
   static final RegExp _hpPrefixPattern = RegExp(
-    r'\bHP\s*([0-9ODQIL|SBZG]{2,3})\b',
+    r'\bHP\s*-?([0-9ODQIL|SBZG]{2,4})\b',
     caseSensitive: false,
   );
 
   static final RegExp _hpSuffixPattern = RegExp(
-    r'\b([0-9ODQIL|SBZG]{2,3})\s*HP\b',
+    r'\b([0-9ODQIL|SBZG]{2,4})\s*HP\b',
     caseSensitive: false,
   );
 
   static final RegExp _bareHpPattern = RegExp(
-    r'\b([0-9ODQIL|SBZG]{2,3})\b',
+    r'\b([0-9ODQIL|SBZG]{2,4})\b',
+    caseSensitive: false,
+  );
+
+  static final RegExp _trailingExplicitHpPattern = RegExp(
+    r'\s+(?:HP\s*-?([0-9ODQIL|SBZG]{2,4})|([0-9ODQIL|SBZG]{2,4})\s*HP)\s*$',
+    caseSensitive: false,
+  );
+
+  static final RegExp _trailingBareHpPattern = RegExp(
+    r'\s+-?([0-9ODQIL|SBZG]{2,4})\s*$',
+    caseSensitive: false,
+  );
+
+  static final RegExp _lvPrefixPattern = RegExp(
+    r'\bLV\.?$',
     caseSensitive: false,
   );
 
@@ -22,9 +37,20 @@ class HpParser {
   static int? parse(
     String rawText, {
     bool allowBareNumber = false,
+  }) =>
+      parseWithRepairs(
+        rawText,
+        allowBareNumber: allowBareNumber,
+      ).hp;
+
+  /// Extracts card HP integer and records any OCR repairs applied
+  /// (e.g. `hp_trailing_symbol_zero` for `-2100 -> 210`).
+  static ({int? hp, List<String> repairs}) parseWithRepairs(
+    String rawText, {
+    bool allowBareNumber = false,
   }) {
     if (rawText.trim().isEmpty) {
-      return null;
+      return (hp: null, repairs: const []);
     }
 
     final patterns = <RegExp>[
@@ -36,17 +62,78 @@ class HpParser {
     for (final pattern in patterns) {
       for (final match in pattern.allMatches(rawText)) {
         final rawGroup = match.group(1)!;
-        if (!RegExp(r'\d').hasMatch(rawGroup)) {
-          continue;
+        final parsed = _parseDigitsCandidate(rawGroup);
+        if (parsed != null) {
+          return parsed;
         }
-        final digits = CollectorNumberParser.fixOcrDigits(rawGroup);
-        if (digits.length < 2 || digits.length > 3) {
-          continue;
+      }
+    }
+    return (hp: null, repairs: const []);
+  }
+
+  /// Extracts and strips trailing HP off a single name/header line while
+  /// preserving numbers attached directly to names (`Porygon2`) and `Lv.` tokens.
+  static ({String cleanedText, int? hp, List<String> repairs})
+      stripAndParseTrailingHp(String rawLine) {
+    final trimmed = rawLine.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (trimmed.isEmpty) {
+      return (cleanedText: '', hp: null, repairs: const []);
+    }
+
+    final explicitMatch = _trailingExplicitHpPattern.firstMatch(trimmed);
+    if (explicitMatch != null) {
+      final rawToken = (explicitMatch.group(1) ?? explicitMatch.group(2))!;
+      final parsed = _parseDigitsCandidate(rawToken);
+      if (parsed != null && parsed.hp != null) {
+        final cleaned = trimmed.substring(0, explicitMatch.start).trim();
+        return (
+          cleanedText: cleaned,
+          hp: parsed.hp,
+          repairs: List<String>.unmodifiable(parsed.repairs),
+        );
+      }
+    }
+
+    final bareMatch = _trailingBareHpPattern.firstMatch(trimmed);
+    if (bareMatch != null) {
+      final prefix = trimmed.substring(0, bareMatch.start).trimRight();
+      if (!_lvPrefixPattern.hasMatch(prefix)) {
+        final parsed = _parseDigitsCandidate(bareMatch.group(1)!);
+        if (parsed != null && parsed.hp != null) {
+          final repairs = <String>[
+            'split_trailing_hp',
+            ...parsed.repairs,
+          ];
+          return (
+            cleanedText: prefix.trim(),
+            hp: parsed.hp,
+            repairs: List<String>.unmodifiable(repairs),
+          );
         }
-        final hp = int.tryParse(digits);
-        if (hp != null && hp >= 10 && hp <= 400 && hp % 10 == 0) {
-          return hp;
-        }
+      }
+    }
+
+    return (cleanedText: trimmed, hp: null, repairs: const []);
+  }
+
+  static ({int? hp, List<String> repairs})? _parseDigitsCandidate(
+    String rawGroup,
+  ) {
+    if (!RegExp(r'\d').hasMatch(rawGroup)) {
+      return null;
+    }
+    final digits = CollectorNumberParser.fixOcrDigits(rawGroup);
+    if (digits.length >= 2 && digits.length <= 3) {
+      final hp = int.tryParse(digits);
+      if (hp != null && hp >= 10 && hp <= 400 && hp % 10 == 0) {
+        return (hp: hp, repairs: const []);
+      }
+      return null;
+    }
+    if (digits.length == 4 && digits.endsWith('0')) {
+      final prefixHp = int.tryParse(digits.substring(0, 3));
+      if (prefixHp != null && prefixHp >= 100 && prefixHp <= 400 && prefixHp % 10 == 0) {
+        return (hp: prefixHp, repairs: const ['hp_trailing_symbol_zero']);
       }
     }
     return null;

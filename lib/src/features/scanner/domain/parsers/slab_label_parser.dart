@@ -126,6 +126,8 @@ class SlabLabelParser {
       }
     }
 
+    final setCode = CollectorNumberParser.parseSlabSetCode(setLine ?? leftText);
+
     return SlabLabelData(
       grader: grader,
       certNumber: certNumber,
@@ -133,6 +135,7 @@ class SlabLabelParser {
       grade: grade,
       releaseYear: releaseYear,
       setLine: setLine,
+      setCode: setCode,
       cardName: cardName,
       collectorNumber: collectorNumber,
     );

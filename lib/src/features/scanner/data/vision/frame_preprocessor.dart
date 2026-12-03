@@ -216,6 +216,9 @@ class PreprocessedPhotoResult {
     this.topCandidateContours = const [],
     this.topStripSharpness,
     this.bottomStripSharpness,
+    this.prepDecodeMs,
+    this.prepCropMs,
+    this.prepRoiMs,
     this.debugGeometry,
     this.croppedCardJpegPath,
     this.topStrip,
@@ -251,6 +254,9 @@ class PreprocessedPhotoResult {
   final List<CandidateContourDiag> topCandidateContours;
   final double? topStripSharpness;
   final double? bottomStripSharpness;
+  final int? prepDecodeMs;
+  final int? prepCropMs;
+  final int? prepRoiMs;
   final PreprocessDebugGeometry? debugGeometry;
   final String? croppedCardJpegPath;
   final VisionImagePayload? topStrip;
@@ -683,6 +689,7 @@ class FramePreprocessor {
 }
 
 PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
+  final decodeWatch = Stopwatch()..start();
   final rawBytes = input.jpegBytes ?? File(input.photoPath!).readAsBytesSync();
   final decoded = cv.imdecode(rawBytes, cv.IMREAD_COLOR);
   if (decoded.isEmpty) {
@@ -709,13 +716,20 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
         needsOrientationFallback && (input.sensorOrientation % 360) != 0
         ? (fallbackRotated = _rotateToUpright(decoded, input.sensorOrientation))
         : decoded;
+    decodeWatch.stop();
+    final prepDecodeMs = decodeWatch.elapsedMilliseconds;
 
+    final cropWatch = Stopwatch()..start();
     final cropOutcome = _detectCardBoundaryOrFallback(
       upright: upright,
       previewAspectRatio: input.previewAspectRatio,
       guide: input.normalizedGuide,
       mode: input.mode,
     );
+    cropWatch.stop();
+    final prepCropMs = cropWatch.elapsedMilliseconds;
+
+    final roiWatch = Stopwatch()..start();
     final cardAutoCropped = cropOutcome.autoCropped;
     cardMat = cropOutcome.cardMat;
 
@@ -769,6 +783,7 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
             }),
             warpQuadInSearch: cropOutcome.warpQuadInSearch,
           );
+          roiWatch.stop();
           return PreprocessedPhotoResult(
             sharpnessScore: sharpnessScore,
             glareRatio: glareRatio,
@@ -791,6 +806,9 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
                 slabTriPass.meanLuminance < kDarkRoiMeanLuminanceThreshold,
             topCandidateContours: cropOutcome.topCandidates,
             topStripSharpness: topStripSharpness,
+            prepDecodeMs: prepDecodeMs,
+            prepCropMs: prepCropMs,
+            prepRoiMs: roiWatch.elapsedMilliseconds,
             debugGeometry: debugGeometry,
             croppedCardJpegPath: croppedCardJpegPath,
             slabBarcodePayload: slabBarcodePayload,
@@ -860,6 +878,7 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
           }),
           warpQuadInSearch: cropOutcome.warpQuadInSearch,
         );
+        roiWatch.stop();
         return PreprocessedPhotoResult(
           sharpnessScore: sharpnessScore,
           glareRatio: glareRatio,
@@ -887,6 +906,9 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
           topCandidateContours: cropOutcome.topCandidates,
           topStripSharpness: topStripSharpness,
           bottomStripSharpness: bottomStripSharpness,
+          prepDecodeMs: prepDecodeMs,
+          prepCropMs: prepCropMs,
+          prepRoiMs: roiWatch.elapsedMilliseconds,
           debugGeometry: debugGeometry,
           croppedCardJpegPath: croppedCardJpegPath,
           topStrip: topPayload,

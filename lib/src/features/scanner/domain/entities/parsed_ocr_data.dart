@@ -6,6 +6,7 @@ class CollectorNumberMatch {
     this.denominator,
     this.setCodeHint,
     this.regulationMarkHint,
+    this.repairs = const [],
   });
 
   final String rawText;
@@ -14,16 +15,19 @@ class CollectorNumberMatch {
   final int? denominator;
   final String? setCodeHint;
   final String? regulationMarkHint;
+  final List<String> repairs;
 }
 
 class TopStripData {
   const TopStripData({
     this.cardName,
     this.hp,
+    this.repairs = const [],
   });
 
   final String? cardName;
   final int? hp;
+  final List<String> repairs;
 }
 
 class SlabLabelData {
@@ -34,6 +38,7 @@ class SlabLabelData {
     this.grade,
     this.releaseYear,
     this.setLine,
+    this.setCode,
     this.cardName,
     this.collectorNumber,
   });
@@ -44,6 +49,7 @@ class SlabLabelData {
   final String? grade;
   final int? releaseYear;
   final String? setLine;
+  final String? setCode;
   final String? cardName;
   final CollectorNumberMatch? collectorNumber;
 }

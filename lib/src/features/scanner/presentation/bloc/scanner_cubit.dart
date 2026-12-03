@@ -592,6 +592,7 @@ class ScannerCubit extends Cubit<ScannerState> {
       final zonesCsv = finalMetrics.zoneGlareRatios.entries
           .map((e) => '${e.key}=${e.value.toStringAsFixed(4)}')
           .join(';');
+      final safeName = (finalMetrics.parsedName ?? '').replaceAll(',', ';');
       debugPrint(
         'GRAIL_SCAN,${outcome.extractedData.mode.name},'
         '${finalMetrics.sharpnessScore.toStringAsFixed(2)},'
@@ -601,7 +602,14 @@ class ScannerCubit extends Cubit<ScannerState> {
         '${finalMetrics.afLockApplied},'
         '${finalMetrics.aeLockApplied},'
         '${finalMetrics.focusMs},'
-        '${finalMetrics.captureMs}',
+        '${finalMetrics.captureMs},'
+        '$safeName,'
+        '${finalMetrics.parsedNameSource ?? ""},'
+        '${finalMetrics.parsedNumber ?? ""},'
+        '${finalMetrics.parsedSetCode ?? ""},'
+        '${finalMetrics.parsedRegulationMark ?? ""},'
+        '${finalMetrics.parsedHp?.toString() ?? ""},'
+        '${finalMetrics.parserRepairs.join(";")}',
       );
       debugPrint(
         'GRAIL_PREP,${outcome.extractedData.mode.name},'
@@ -625,7 +633,10 @@ class ScannerCubit extends Cubit<ScannerState> {
         '${finalMetrics.collectorNumberPass ?? ""},'
         '${finalMetrics.topStripSharpness?.toStringAsFixed(1) ?? ""},'
         '${finalMetrics.bottomStripSharpness?.toStringAsFixed(1) ?? ""},'
-        '${finalMetrics.topCandidateContours.join(";")}',
+        '${finalMetrics.topCandidateContours.join(";")},'
+        '${finalMetrics.prepDecodeMs?.toString() ?? ""},'
+        '${finalMetrics.prepCropMs?.toString() ?? ""},'
+        '${finalMetrics.prepRoiMs?.toString() ?? ""}',
       );
     }
 

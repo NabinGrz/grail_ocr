@@ -27,11 +27,19 @@ class ScannerDebugMetrics {
     this.ocrPassSequence = const [],
     this.collectorNumberPass,
     this.activeBottomPass,
+    this.parserRepairs = const [],
     this.parsedName,
+    this.parsedNameSource,
     this.parsedNumber,
+    this.parsedSetCode,
+    this.parsedRegulationMark,
+    this.parsedHp,
     this.roiOcrTexts = const {},
     this.detectedBarcodes = const [],
     this.prepMs = 0,
+    this.prepDecodeMs,
+    this.prepCropMs,
+    this.prepRoiMs,
     this.ocrMs = 0,
     this.paddleOcrMs = 0,
     this.ocrPasses = 0,
@@ -71,11 +79,19 @@ class ScannerDebugMetrics {
   final List<String> ocrPassSequence;
   final String? collectorNumberPass;
   final String? activeBottomPass;
+  final List<String> parserRepairs;
   final String? parsedName;
+  final String? parsedNameSource;
   final String? parsedNumber;
+  final String? parsedSetCode;
+  final String? parsedRegulationMark;
+  final int? parsedHp;
   final Map<String, String> roiOcrTexts;
   final List<String> detectedBarcodes;
   final int prepMs;
+  final int? prepDecodeMs;
+  final int? prepCropMs;
+  final int? prepRoiMs;
   final int ocrMs;
   final int paddleOcrMs;
   final int ocrPasses;
@@ -125,11 +141,19 @@ class ScannerDebugMetrics {
       ocrPassSequence: ocrPassSequence,
       collectorNumberPass: collectorNumberPass,
       activeBottomPass: activeBottomPass,
+      parserRepairs: parserRepairs,
       parsedName: parsedName,
+      parsedNameSource: parsedNameSource,
       parsedNumber: parsedNumber,
+      parsedSetCode: parsedSetCode,
+      parsedRegulationMark: parsedRegulationMark,
+      parsedHp: parsedHp,
       roiOcrTexts: roiOcrTexts,
       detectedBarcodes: detectedBarcodes,
       prepMs: prepMs,
+      prepDecodeMs: prepDecodeMs,
+      prepCropMs: prepCropMs,
+      prepRoiMs: prepRoiMs,
       ocrMs: ocrMs,
       paddleOcrMs: paddleOcrMs,
       ocrPasses: ocrPasses,

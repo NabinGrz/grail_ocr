@@ -110,7 +110,9 @@ class DebugMetricsOverlay extends StatelessWidget {
               ],
             ),
             Text(
-              'Timing: prep ${metrics.prepMs}ms | ocr ${metrics.ocrMs}ms '
+              'Timing: prep ${metrics.prepMs}ms'
+              '${_buildPrepBreakdownSuffix(metrics)} | '
+              'ocr ${metrics.ocrMs}ms '
               '(${metrics.ocrPasses}p) | total ${metrics.totalMs}ms | '
               'autoCrop=${metrics.cardAutoCropped ? "YES" : "NO"}'
               '${metrics.activeBottomPass != null ? " | pass: ${metrics.activeBottomPass}" : ""}',
@@ -201,8 +203,14 @@ class DebugMetricsOverlay extends StatelessWidget {
               ],
             ),
             Text(
-              'Parsed: name=${metrics.parsedName ?? "?"} | #=${metrics.parsedNumber ?? "?"}',
-              maxLines: 1,
+              'Parsed: name=${metrics.parsedName ?? "?"} | '
+              'src=${metrics.parsedNameSource ?? "-"} | '
+              '#=${metrics.parsedNumber ?? "?"} | '
+              'set=${metrics.parsedSetCode ?? "-"} | '
+              'reg=${metrics.parsedRegulationMark ?? "-"} | '
+              'HP=${metrics.parsedHp?.toString() ?? "?"}'
+              '${metrics.parserRepairs.isNotEmpty ? " | repairs=${metrics.parserRepairs.join(";")}" : ""}',
+              maxLines: 3,
               overflow: TextOverflow.ellipsis,
             ),
             if (metrics.detectedBarcodes.isNotEmpty)
@@ -231,6 +239,15 @@ class DebugMetricsOverlay extends StatelessWidget {
       return '-';
     }
     return applied ? 'ON' : 'OFF';
+  }
+
+  static String _buildPrepBreakdownSuffix(ScannerDebugMetrics metrics) {
+    if (metrics.prepDecodeMs == null &&
+        metrics.prepCropMs == null &&
+        metrics.prepRoiMs == null) {
+      return '';
+    }
+    return ' (dec:${metrics.prepDecodeMs ?? 0}/crop:${metrics.prepCropMs ?? 0}/roi:${metrics.prepRoiMs ?? 0})';
   }
 
   static String _buildRoiSharpnessSuffix(ScannerDebugMetrics metrics) {

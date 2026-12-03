@@ -127,6 +127,9 @@ void main() {
       expect(result.topCandidateContours.first.reason, 'accepted');
       expect(result.topStripSharpness, isNotNull);
       expect(result.bottomStripSharpness, isNotNull);
+      expect(result.prepDecodeMs, isNotNull);
+      expect(result.prepCropMs, isNotNull);
+      expect(result.prepRoiMs, isNotNull);
     });
 
     test('records fallback reason, corner luminance decisions, and OCR pass sequence without altering CaptureMetrics JSON', () async {

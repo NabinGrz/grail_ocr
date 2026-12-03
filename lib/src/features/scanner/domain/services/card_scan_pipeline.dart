@@ -153,6 +153,16 @@ class CardScanPipeline {
     String? setCodeSource;
     String? regMark;
     String? regMarkSource;
+    final parserRepairs = <String>[];
+    void recordRepairs(List<String> repairs) {
+      for (final repair in repairs) {
+        if (!parserRepairs.contains(repair)) {
+          parserRepairs.add(repair);
+        }
+      }
+    }
+    recordRepairs(topData.repairs);
+
     var activePass = blCorner.pass1Label;
 
     void absorbBottomPass({
@@ -174,6 +184,7 @@ class CardScanPipeline {
         numberMatch = candidateNumber;
         numberSource = sourceTag;
         collectorNumberPass = roiKey;
+        recordRepairs(candidateNumber.repairs);
         if (candidateNumber.setCodeHint != null) {
           setCode = candidateNumber.setCodeHint;
           setCodeSource = sourceTag;
@@ -186,10 +197,14 @@ class CardScanPipeline {
       if (setCode == null && meta.setCode != null) {
         setCode = meta.setCode;
         setCodeSource = sourceTag;
+        recordRepairs(meta.repairs);
       }
       if (regMark == null && meta.regulationMark != null) {
         regMark = meta.regulationMark;
-        regMarkSource = sourceTag;
+        regMarkSource = meta.repairs.contains('inferred_reg_mark_g')
+            ? 'inferred_reg_mark_g'
+            : sourceTag;
+        recordRepairs(meta.repairs);
       }
     }
 
@@ -291,6 +306,7 @@ class CardScanPipeline {
               numberSource = paddleSourceTag;
               activePass = paddlePassKey;
               collectorNumberPass = paddlePassKey;
+              recordRepairs(candidateNumber.repairs);
             }
             if (candidateNumber.setCodeHint != null &&
                 (setCode == null || forcePaddleForBottom)) {
@@ -308,12 +324,16 @@ class CardScanPipeline {
                   (forcePaddleForBottom && candidateNumber != null))) {
             setCode = meta.setCode;
             setCodeSource = paddleSourceTag;
+            recordRepairs(meta.repairs);
           }
           if (meta.regulationMark != null &&
               (regMark == null ||
                   (forcePaddleForBottom && candidateNumber != null))) {
             regMark = meta.regulationMark;
-            regMarkSource = paddleSourceTag;
+            regMarkSource = meta.repairs.contains('inferred_reg_mark_g')
+                ? 'inferred_reg_mark_g'
+                : paddleSourceTag;
+            recordRepairs(meta.repairs);
           }
           if (paddleFoundNumber) {
             break;
@@ -330,13 +350,34 @@ class CardScanPipeline {
       paddleOcrMs = paddleWatch.elapsedMilliseconds;
     }
 
+    var resolvedCardName = topData.cardName;
+    var resolvedCardNameSource = resolvedCardName != null
+        ? (topData.repairs.contains('inferred_tag_team_gx')
+            ? 'rule_inferred'
+            : 'ocr_raw')
+        : null;
+    if (resolvedCardName != null && topData.hp != null) {
+      final bottomTexts = roiTexts.entries
+          .where((e) => e.key != 'topStrip')
+          .map((e) => e.value);
+      final inferred = TopStripParser.inferSuffixFromBottomTexts(
+        resolvedCardName,
+        bottomTexts,
+      );
+      if (inferred != null) {
+        resolvedCardName = inferred.name;
+        resolvedCardNameSource = 'rule_inferred';
+        recordRepairs([inferred.repair]);
+      }
+    }
+
     ocrPhaseWatch.stop();
     final totalMs = prepMs + ocrPhaseWatch.elapsedMilliseconds;
 
     final extracted = ExtractedFieldsPayload(
       cardName: ExtractedField<String>(
-        value: topData.cardName,
-        source: topData.cardName != null ? 'ocr_raw' : null,
+        value: resolvedCardName,
+        source: resolvedCardNameSource,
       ),
       collectorNumber: ExtractedField<String>(
         value: numberMatch?.formatted,
@@ -437,10 +478,18 @@ class CardScanPipeline {
         ocrPassSequence: List<String>.unmodifiable(passSequence),
         collectorNumberPass: collectorNumberPass,
         activeBottomPass: activePass,
-        parsedName: topData.cardName,
+        parserRepairs: List<String>.unmodifiable(parserRepairs),
+        parsedName: resolvedCardName,
+        parsedNameSource: extracted.cardName.source,
         parsedNumber: numberMatch?.formatted,
+        parsedSetCode: setCode,
+        parsedRegulationMark: regMark,
+        parsedHp: topData.hp,
         roiOcrTexts: roiTexts,
         prepMs: prepMs,
+        prepDecodeMs: preprocessed.prepDecodeMs,
+        prepCropMs: preprocessed.prepCropMs,
+        prepRoiMs: preprocessed.prepRoiMs,
         ocrMs: ocrMs,
         paddleOcrMs: paddleOcrMs,
         ocrPasses: ocrPasses,
@@ -448,7 +497,7 @@ class CardScanPipeline {
         captureMs: captureMs,
         blurRetryCount: blurRetryCount,
         statusNote:
-            '[$qualityFlag] Name=${topData.cardName ?? "?"} #=${numberMatch?.formatted ?? "?"} HP=${topData.hp ?? "?"}',
+            '[$qualityFlag] Name=${resolvedCardName ?? "?"} #=${numberMatch?.formatted ?? "?"} HP=${topData.hp ?? "?"}',
       ),
     );
   }
@@ -547,7 +596,8 @@ class CardScanPipeline {
     var gradeSource = grade != null ? bestSource : null;
     var cardNameSource = cardName != null ? bestSource : null;
     var collectorNumberSource = collectorNumber != null ? bestSource : null;
-    var setCodeSource = collectorNumber?.setCodeHint != null ? bestSource : null;
+    var setCode = bestSlabData.setCode ?? collectorNumber?.setCodeHint;
+    var setCodeSource = setCode != null ? bestSource : null;
     var certSource = certFromBarcode
         ? 'barcode'
         : (certNumber != null ? bestSource : null);
@@ -621,9 +671,12 @@ class CardScanPipeline {
         collectorNumber = paddleData.collectorNumber;
         collectorNumberSource = paddleSourceTag;
         collectorNumberPass = paddlePassKey;
-        setCodeSource = paddleData.collectorNumber?.setCodeHint != null
-            ? paddleSourceTag
-            : null;
+      }
+      final paddleSetCode =
+          paddleData.setCode ?? paddleData.collectorNumber?.setCodeHint;
+      if (shouldAdopt(paddleSetCode, setCode)) {
+        setCode = paddleSetCode;
+        setCodeSource = paddleSourceTag;
       }
       if (shouldAdopt(paddleData.releaseYear, releaseYear)) {
         releaseYear = paddleData.releaseYear;
@@ -651,7 +704,7 @@ class CardScanPipeline {
         source: collectorNumberSource,
       ),
       setCode: ExtractedField<String>(
-        value: collectorNumber?.setCodeHint,
+        value: setCode,
         source: setCodeSource,
       ),
     );
@@ -744,11 +797,17 @@ class CardScanPipeline {
         ocrPassSequence: List<String>.unmodifiable(passSequence),
         collectorNumberPass: collectorNumberPass,
         activeBottomPass: activePass,
+        parserRepairs: collectorNumber?.repairs ?? const [],
         parsedName: cardName,
+        parsedNameSource: cardNameSource,
         parsedNumber: collectorNumber?.formatted,
+        parsedSetCode: setCode,
         roiOcrTexts: roiTexts,
         detectedBarcodes: barcodes,
         prepMs: prepMs,
+        prepDecodeMs: preprocessed.prepDecodeMs,
+        prepCropMs: preprocessed.prepCropMs,
+        prepRoiMs: preprocessed.prepRoiMs,
         ocrMs: ocrMs,
         paddleOcrMs: paddleOcrMs,
         ocrPasses: ocrPasses,

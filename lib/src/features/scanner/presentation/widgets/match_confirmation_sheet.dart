@@ -569,6 +569,13 @@ class _EditableField extends StatelessWidget {
   Widget build(BuildContext context) {
     final isManual = source == 'manual_edit';
     final isPaddle = source == 'paddle_onnx';
+    final isInferred =
+        source == 'rule_inferred' ||
+        source == 'inferred_reg_mark_g' ||
+        source == 'inferred';
+    final badgeLabel = isPaddle ? 'Local AI' : (isInferred ? 'inferred' : null);
+    final badgeColor = isPaddle ? Colors.cyanAccent : Colors.orangeAccent;
+
     return TextFormField(
       controller: controller,
       keyboardType: keyboardType,
@@ -579,7 +586,7 @@ class _EditableField extends StatelessWidget {
         fontWeight: FontWeight.w600,
       ),
       decoration: InputDecoration(
-        label: isPaddle
+        label: badgeLabel != null
             ? Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -587,14 +594,14 @@ class _EditableField extends StatelessWidget {
                     child: Text(
                       label,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.cyanAccent,
+                      style: TextStyle(
+                        color: badgeColor,
                         fontSize: 11,
                       ),
                     ),
                   ),
                   const SizedBox(width: 4),
-                  const _LocalAiBadge(),
+                  _FieldSourceBadge(text: badgeLabel, color: badgeColor),
                 ],
               )
             : Text(
@@ -617,8 +624,8 @@ class _EditableField extends StatelessWidget {
           borderSide: BorderSide(
             color: isManual
                 ? Colors.amberAccent.withValues(alpha: 0.6)
-                : isPaddle
-                    ? Colors.cyanAccent.withValues(alpha: 0.5)
+                : badgeLabel != null
+                    ? badgeColor.withValues(alpha: 0.5)
                     : Colors.white12,
           ),
         ),
@@ -632,25 +639,31 @@ class _EditableField extends StatelessWidget {
   }
 }
 
-class _LocalAiBadge extends StatelessWidget {
-  const _LocalAiBadge();
+class _FieldSourceBadge extends StatelessWidget {
+  const _FieldSourceBadge({
+    required this.text,
+    required this.color,
+  });
+
+  final String text;
+  final Color color;
 
   @override
   Widget build(BuildContext context) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
       decoration: BoxDecoration(
-        color: Colors.cyanAccent.withValues(alpha: 0.16),
+        color: color.withValues(alpha: 0.16),
         borderRadius: BorderRadius.circular(6),
         border: Border.all(
-          color: Colors.cyanAccent.withValues(alpha: 0.5),
+          color: color.withValues(alpha: 0.5),
           width: 0.7,
         ),
       ),
-      child: const Text(
-        'Local AI',
+      child: Text(
+        text,
         style: TextStyle(
-          color: Colors.cyanAccent,
+          color: color,
           fontSize: 9,
           fontWeight: FontWeight.w700,
         ),

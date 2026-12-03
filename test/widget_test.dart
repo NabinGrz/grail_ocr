@@ -162,8 +162,16 @@ void main() {
               glareRatio: 0.035,
               activeBottomPass: 'clahe',
               parsedName: 'Charizard ex',
+              parsedNameSource: 'ocr_raw',
               parsedNumber: '125/197',
+              parsedSetCode: 'OBF',
+              parsedRegulationMark: 'G',
+              parsedHp: 330,
+              parserRepairs: ['spaced_slash', 'inferred_reg_mark_g'],
               prepMs: 12,
+              prepDecodeMs: 4,
+              prepCropMs: 5,
+              prepRoiMs: 3,
               ocrMs: 30,
               ocrPasses: 2,
               totalMs: 42,
@@ -185,7 +193,7 @@ void main() {
     expect(find.textContaining('Glare: 3.5%'), findsOneWidget);
     expect(
       find.textContaining(
-        'Timing: prep 12ms | ocr 30ms (2p) | total 42ms | autoCrop=NO | pass: clahe',
+        'Timing: prep 12ms (dec:4/crop:5/roi:3) | ocr 30ms (2p) | total 42ms | autoCrop=NO | pass: clahe',
       ),
       findsOneWidget,
     );
@@ -198,7 +206,9 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.textContaining('Parsed: name=Charizard ex | #=125/197'),
+      find.textContaining(
+        'Parsed: name=Charizard ex | src=ocr_raw | #=125/197 | set=OBF | reg=G | HP=330 | repairs=spaced_slash;inferred_reg_mark_g',
+      ),
       findsOneWidget,
     );
     expect(find.text('Save Debug ROIs'), findsOneWidget);
@@ -532,5 +542,58 @@ void main() {
       ),
       findsOneWidget,
     );
+  });
+
+  testWidgets('MatchConfirmationSheet renders inferred badges for rule_inferred name and inferred_reg_mark_g while remaining editable', (
+    tester,
+  ) async {
+    const data = ExtractedCardData(
+      mode: ScanMode.raw,
+      readyForValidation: true,
+      captureMetrics: CaptureMetrics(
+        sharpnessScore: 300.0,
+        glareRatio: 0.0,
+        isBlurry: false,
+        hasGlare: false,
+        cardAutoCropped: true,
+      ),
+      extracted: ExtractedFieldsPayload(
+        cardName: ExtractedField(value: 'Bellibolt ex', source: 'rule_inferred'),
+        collectorNumber: ExtractedField(value: '237/193', source: 'ocr_inverted'),
+        setCode: ExtractedField(value: 'PAL', source: 'ocr_inverted'),
+        regulationMark: ExtractedField(value: 'G', source: 'inferred_reg_mark_g'),
+        hp: ExtractedField(value: 280, source: 'ocr_raw'),
+      ),
+    );
+
+    ExtractedCardData? confirmed;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MatchConfirmationSheet(
+            data: data,
+            selectedFinish: CardFinish.normal,
+            onSelectFinish: (_) {},
+            onRetake: () {},
+            onConfirm: (d) => confirmed = d,
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('inferred'), findsNWidgets(2));
+
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Bellibolt ex'),
+      'Bellibolt',
+    );
+    await tester.pump();
+    expect(find.text('inferred'), findsOneWidget);
+    expect(find.text('Card Name (edited)'), findsOneWidget);
+
+    await tester.tap(find.text('Confirm'));
+    await tester.pump();
+    expect(confirmed?.extracted.cardName.source, 'manual_edit');
+    expect(confirmed?.extracted.regulationMark.source, 'inferred_reg_mark_g');
   });
 }
