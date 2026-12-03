@@ -121,6 +121,12 @@ void main() {
       expect(result.warpMinCornerAngleDeg, inInclusiveRange(80.0, 95.0));
       expect(result.warpMaxCornerAngleDeg, inInclusiveRange(85.0, 100.0));
       expect(result.debugGeometry?.warpQuadInSearch, hasLength(4));
+      expect(result.topCandidateContours, isNotEmpty);
+      expect(result.topCandidateContours.first.rank, 1);
+      expect(result.topCandidateContours.first.accepted, isTrue);
+      expect(result.topCandidateContours.first.reason, 'accepted');
+      expect(result.topStripSharpness, isNotNull);
+      expect(result.bottomStripSharpness, isNotNull);
     });
 
     test('records fallback reason, corner luminance decisions, and OCR pass sequence without altering CaptureMetrics JSON', () async {
@@ -188,6 +194,11 @@ void main() {
       expect(debug.brIsDark, isFalse);
       expect(debug.roiMeanLuma, isNotNull);
       expect(debug.roiIsDark, isFalse);
+      expect(debug.topStripSharpness, greaterThanOrEqualTo(0.0));
+      expect(debug.bottomStripSharpness, greaterThanOrEqualTo(0.0));
+      expect(debug.topCandidateContours.length, inInclusiveRange(1, 3));
+      expect(debug.topCandidateContours.first, contains('#1:'));
+      expect(debug.topCandidateContours.first, isNot(contains(',')));
 
       expect(debug.ocrPassSequence, [
         'topStrip',
@@ -270,6 +281,10 @@ void main() {
           names.singleWhere((n) => n.endsWith('_debug_cropped_rois.png'));
       final frameGuidesName =
           names.singleWhere((n) => n.endsWith('_debug_frame_guides.jpg'));
+      final cannyEdgesName =
+          names.singleWhere((n) => n.endsWith('_debug_canny_edges.png'));
+      final searchContoursName =
+          names.singleWhere((n) => n.endsWith('_debug_search_contours.png'));
       final originalRawName =
           names.singleWhere((n) => n.endsWith('_original_raw.jpg'));
       final metaJsonName =
@@ -277,6 +292,11 @@ void main() {
 
       expect(File('${savedDir.path}/$croppedRoisName').lengthSync(), greaterThan(0));
       expect(File('${savedDir.path}/$frameGuidesName').lengthSync(), greaterThan(0));
+      expect(File('${savedDir.path}/$cannyEdgesName').lengthSync(), greaterThan(0));
+      expect(
+        File('${savedDir.path}/$searchContoursName').lengthSync(),
+        greaterThan(0),
+      );
 
       final metaFile = File('${savedDir.path}/$metaJsonName');
       final metaMap =
@@ -325,6 +345,9 @@ void main() {
       expect(defaults.autoCropFallbackReason, isNull);
       expect(defaults.ocrPassSequence, isEmpty);
       expect(defaults.collectorNumberPass, isNull);
+      expect(defaults.topCandidateContours, isEmpty);
+      expect(defaults.topStripSharpness, isNull);
+      expect(defaults.bottomStripSharpness, isNull);
     });
   });
 }

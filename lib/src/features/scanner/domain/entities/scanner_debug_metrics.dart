@@ -15,6 +15,9 @@ class ScannerDebugMetrics {
     this.warpMinEdgeRatio,
     this.warpMinCornerAngleDeg,
     this.warpMaxCornerAngleDeg,
+    this.topCandidateContours = const [],
+    this.topStripSharpness,
+    this.bottomStripSharpness,
     this.blMeanLuma,
     this.brMeanLuma,
     this.roiMeanLuma,
@@ -56,6 +59,9 @@ class ScannerDebugMetrics {
   final double? warpMinEdgeRatio;
   final double? warpMinCornerAngleDeg;
   final double? warpMaxCornerAngleDeg;
+  final List<String> topCandidateContours;
+  final double? topStripSharpness;
+  final double? bottomStripSharpness;
   final double? blMeanLuma;
   final double? brMeanLuma;
   final double? roiMeanLuma;
@@ -107,6 +113,9 @@ class ScannerDebugMetrics {
       warpMinEdgeRatio: warpMinEdgeRatio,
       warpMinCornerAngleDeg: warpMinCornerAngleDeg,
       warpMaxCornerAngleDeg: warpMaxCornerAngleDeg,
+      topCandidateContours: topCandidateContours,
+      topStripSharpness: topStripSharpness,
+      bottomStripSharpness: bottomStripSharpness,
       blMeanLuma: blMeanLuma,
       brMeanLuma: brMeanLuma,
       roiMeanLuma: roiMeanLuma,

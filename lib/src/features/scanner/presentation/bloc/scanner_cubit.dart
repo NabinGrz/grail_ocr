@@ -622,7 +622,10 @@ class ScannerCubit extends Cubit<ScannerState> {
         '$kDarkCornerLuminanceThreshold,'
         '$kDarkRoiMeanLuminanceThreshold,'
         '${finalMetrics.ocrPassSequence.join(";")},'
-        '${finalMetrics.collectorNumberPass ?? ""}',
+        '${finalMetrics.collectorNumberPass ?? ""},'
+        '${finalMetrics.topStripSharpness?.toStringAsFixed(1) ?? ""},'
+        '${finalMetrics.bottomStripSharpness?.toStringAsFixed(1) ?? ""},'
+        '${finalMetrics.topCandidateContours.join(";")}',
       );
     }
 

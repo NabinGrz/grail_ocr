@@ -469,7 +469,7 @@ void main() {
     );
   });
 
-  testWidgets('DebugMetricsOverlay renders 2A Crop, Luma, and Passes lines', (
+  testWidgets('DebugMetricsOverlay renders 2A/2A.1 Crop, Sharpness, Contours, Luma, and Passes lines', (
     tester,
   ) async {
     await tester.pumpWidget(
@@ -478,11 +478,17 @@ void main() {
           body: DebugMetricsOverlay(
             metrics: const ScannerDebugMetrics(
               sharpnessScore: 259.6,
+              topStripSharpness: 182.4,
+              bottomStripSharpness: 94.2,
               glareRatio: 0.0,
               cardAutoCropped: false,
               autoCropStrategy: 'fallback',
               autoCropFallbackReason: 'area_too_small',
               autoCropAreaFraction: 0.24,
+              topCandidateContours: [
+                '#1:a=0.24/ar=0.71/v=6/area_too_small',
+                '#2:a=0.09/ar=1.10/v=8/area_too_small',
+              ],
               blMeanLuma: 104.2,
               blIsDark: true,
               brMeanLuma: 158.7,
@@ -503,7 +509,17 @@ void main() {
     );
 
     expect(
+      find.text('[OK] Sharp: 259.6 (Top:182.4 Bot:94.2) | Glare: 0.0%'),
+      findsOneWidget,
+    );
+    expect(
       find.text('Crop: FALLBACK(area_too_small) | area=0.24'),
+      findsOneWidget,
+    );
+    expect(
+      find.text(
+        'Top3Contours: #1:a=0.24/ar=0.71/v=6/area_too_small | #2:a=0.09/ar=1.10/v=8/area_too_small',
+      ),
       findsOneWidget,
     );
     expect(

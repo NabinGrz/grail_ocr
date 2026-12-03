@@ -6,7 +6,7 @@ import 'package:camera/camera.dart';
 
 /// Kill-switch to disable pre-capture AF/AE locking if a device HAL
 /// misbehaves (e.g. stalls on `FocusMode.locked` or `ExposureMode.locked`).
-const bool kEnableAfAeLockOnCapture = true;
+const bool kEnableAfAeLockOnCapture = false;
 
 /// Window during which a user's tap-to-focus point stays authoritative before
 /// capture re-centers AF/AE onto the viewfinder guide center.

@@ -60,6 +60,7 @@ void main() {
       final result = await CameraCaptureSession.runWithFocusAndExposureLock<String>(
         target: target,
         guideCenterPoint: const Offset(0.5, 0.45),
+        enableLock: true,
         onStatusChanged: statuses.add,
         delay: (duration) async {
           waitedDuration = duration;
@@ -100,6 +101,7 @@ void main() {
         () => CameraCaptureSession.runWithFocusAndExposureLock<void>(
           target: target,
           guideCenterPoint: const Offset(0.5, 0.5),
+          enableLock: true,
           delay: (_) async {},
           action: (_) async {
             throw StateError('takePicture failed');
@@ -119,6 +121,7 @@ void main() {
       await CameraCaptureSession.runWithFocusAndExposureLock<void>(
         target: target,
         guideCenterPoint: const Offset(0.5, 0.5),
+        enableLock: true,
         lastTapFocusAt: now.subtract(
           const Duration(milliseconds: kTapFocusValidityMs - 500),
         ),
@@ -137,6 +140,7 @@ void main() {
       await CameraCaptureSession.runWithFocusAndExposureLock<void>(
         target: targetExpired,
         guideCenterPoint: const Offset(0.5, 0.5),
+        enableLock: true,
         lastTapFocusAt: now.subtract(
           const Duration(milliseconds: kTapFocusValidityMs + 100),
         ),
@@ -160,6 +164,7 @@ void main() {
       final result = await CameraCaptureSession.runWithFocusAndExposureLock<int>(
         target: target,
         guideCenterPoint: const Offset(0.5, 0.5),
+        enableLock: true,
         onStatusChanged: statuses.add,
         delay: (_) async {},
         action: (lockResult) async {
@@ -177,14 +182,14 @@ void main() {
       expect(target.exposureModes, [ExposureMode.auto]);
     });
 
-    test('enableLock=false kill-switch bypasses settle and locking cleanly', () async {
+    test('enableLock=false kill-switch bypasses settle and locking cleanly and is default', () async {
+      expect(kEnableAfAeLockOnCapture, isFalse);
       final target = _FakeCameraFocusLockTarget();
       final statuses = <String>[];
 
       await CameraCaptureSession.runWithFocusAndExposureLock<void>(
         target: target,
         guideCenterPoint: const Offset(0.5, 0.5),
-        enableLock: false,
         onStatusChanged: statuses.add,
         action: (lockResult) async {
           expect(lockResult.afLockApplied, isFalse);

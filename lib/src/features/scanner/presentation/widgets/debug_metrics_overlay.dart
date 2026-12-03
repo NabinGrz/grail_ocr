@@ -62,7 +62,8 @@ class DebugMetricsOverlay extends StatelessWidget {
               children: [
                 Expanded(
                   child: Text(
-                    '[$qualityLabel] Sharp: ${metrics.sharpnessScore.toStringAsFixed(1)} | '
+                    '[$qualityLabel] Sharp: ${metrics.sharpnessScore.toStringAsFixed(1)}'
+                    '${_buildRoiSharpnessSuffix(metrics)} | '
                     'Glare: ${(metrics.glareRatio * 100).toStringAsFixed(1)}%',
                     style: TextStyle(
                       color: (metrics.isBlurry || metrics.hasGlare)
@@ -140,6 +141,12 @@ class DebugMetricsOverlay extends StatelessWidget {
             if (metrics.autoCropStrategy != null ||
                 metrics.autoCropFallbackReason != null)
               Text(_buildCropDiagnosticLine(metrics)),
+            if (metrics.topCandidateContours.isNotEmpty)
+              Text(
+                'Top3Contours: ${metrics.topCandidateContours.join(" | ")}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
             if (metrics.blMeanLuma != null ||
                 metrics.brMeanLuma != null ||
                 metrics.roiMeanLuma != null)
@@ -224,6 +231,17 @@ class DebugMetricsOverlay extends StatelessWidget {
       return '-';
     }
     return applied ? 'ON' : 'OFF';
+  }
+
+  static String _buildRoiSharpnessSuffix(ScannerDebugMetrics metrics) {
+    final parts = <String>[];
+    if (metrics.topStripSharpness != null) {
+      parts.add('Top:${metrics.topStripSharpness!.toStringAsFixed(1)}');
+    }
+    if (metrics.bottomStripSharpness != null) {
+      parts.add('Bot:${metrics.bottomStripSharpness!.toStringAsFixed(1)}');
+    }
+    return parts.isEmpty ? '' : ' (${parts.join(" ")})';
   }
 
   static String _buildCropDiagnosticLine(ScannerDebugMetrics metrics) {

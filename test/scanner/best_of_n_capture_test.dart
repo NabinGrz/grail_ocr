@@ -512,6 +512,7 @@ void main() {
       final selection = await CameraCaptureSession.runWithFocusAndExposureLock<BestFrameSelection?>(
         target: lockTarget,
         guideCenterPoint: const Offset(0.5, 0.5),
+        enableLock: true,
         delay: (_) async {},
         onStatusChanged: cubit.updateCaptureStatus,
         action: (lockResult) => cubit.acquireBestFrame(

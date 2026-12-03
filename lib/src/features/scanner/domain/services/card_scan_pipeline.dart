@@ -423,6 +423,11 @@ class CardScanPipeline {
         warpMinEdgeRatio: preprocessed.warpMinEdgeRatio,
         warpMinCornerAngleDeg: preprocessed.warpMinCornerAngleDeg,
         warpMaxCornerAngleDeg: preprocessed.warpMaxCornerAngleDeg,
+        topCandidateContours: List<String>.unmodifiable(
+          preprocessed.topCandidateContours.map((c) => c.toLogString()),
+        ),
+        topStripSharpness: preprocessed.topStripSharpness,
+        bottomStripSharpness: preprocessed.bottomStripSharpness,
         blMeanLuma: preprocessed.blMeanLuma,
         brMeanLuma: preprocessed.brMeanLuma,
         roiMeanLuma: preprocessed.roiMeanLuma,
@@ -729,6 +734,11 @@ class CardScanPipeline {
         warpMinEdgeRatio: preprocessed.warpMinEdgeRatio,
         warpMinCornerAngleDeg: preprocessed.warpMinCornerAngleDeg,
         warpMaxCornerAngleDeg: preprocessed.warpMaxCornerAngleDeg,
+        topCandidateContours: List<String>.unmodifiable(
+          preprocessed.topCandidateContours.map((c) => c.toLogString()),
+        ),
+        topStripSharpness: preprocessed.topStripSharpness,
+        bottomStripSharpness: preprocessed.bottomStripSharpness,
         roiMeanLuma: preprocessed.roiMeanLuma,
         roiIsDark: preprocessed.roiIsDark,
         ocrPassSequence: List<String>.unmodifiable(passSequence),

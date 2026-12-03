@@ -55,6 +55,29 @@ class PreprocessDebugGeometry {
   final List<List<double>>? warpQuadInSearch;
 }
 
+class CandidateContourDiag {
+  const CandidateContourDiag({
+    required this.rank,
+    required this.areaFraction,
+    required this.aspectRatio,
+    required this.vertexCount,
+    required this.accepted,
+    required this.reason,
+  });
+
+  final int rank;
+  final double areaFraction;
+  final double? aspectRatio;
+  final int vertexCount;
+  final bool accepted;
+  final String reason;
+
+  String toLogString() {
+    final ar = aspectRatio != null ? aspectRatio!.toStringAsFixed(2) : 'na';
+    return '#$rank:a=${areaFraction.toStringAsFixed(2)}/ar=$ar/v=$vertexCount/$reason';
+  }
+}
+
 const double kDefaultSharpnessThreshold = 40.0;
 const double kDefaultGlareThreshold = 0.30;
 const double kDefaultLocalGlareThreshold = 0.18;
@@ -190,6 +213,9 @@ class PreprocessedPhotoResult {
     this.blIsDark,
     this.brIsDark,
     this.roiIsDark,
+    this.topCandidateContours = const [],
+    this.topStripSharpness,
+    this.bottomStripSharpness,
     this.debugGeometry,
     this.croppedCardJpegPath,
     this.topStrip,
@@ -222,6 +248,9 @@ class PreprocessedPhotoResult {
   final bool? blIsDark;
   final bool? brIsDark;
   final bool? roiIsDark;
+  final List<CandidateContourDiag> topCandidateContours;
+  final double? topStripSharpness;
+  final double? bottomStripSharpness;
   final PreprocessDebugGeometry? debugGeometry;
   final String? croppedCardJpegPath;
   final VisionImagePayload? topStrip;
@@ -410,6 +439,40 @@ class FramePreprocessor {
                 }
               } finally {
                 annotatedFrame.dispose();
+              }
+
+              final searchCvRect = _pixelToCvRect(debugGeometry.searchRect);
+              if (searchCvRect.x >= 0 &&
+                  searchCvRect.y >= 0 &&
+                  searchCvRect.width > 0 &&
+                  searchCvRect.height > 0 &&
+                  searchCvRect.x + searchCvRect.width <= uprightRaw.cols &&
+                  searchCvRect.y + searchCvRect.height <= uprightRaw.rows) {
+                final searchMat = uprightRaw.region(searchCvRect);
+                final analysis = _inspectSearchContours(
+                  searchMat: searchMat,
+                  mode: mode,
+                );
+                try {
+                  out[nameFor('debug_canny_edges')] = _encodePng(
+                    analysis.edges,
+                  );
+                  final contourOverlay = analysis.small.clone();
+                  try {
+                    _drawSearchContoursOverlay(
+                      contourOverlay,
+                      analysis,
+                    );
+                    out[nameFor('debug_search_contours')] = _encodePng(
+                      contourOverlay,
+                    );
+                  } finally {
+                    contourOverlay.dispose();
+                  }
+                } finally {
+                  analysis.dispose();
+                  searchMat.dispose();
+                }
               }
             } finally {
               if (rotatedRaw != null && !identical(rotatedRaw, decodedRaw)) {
@@ -633,7 +696,6 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
   cv.Mat? fallbackRotated;
   cv.Mat? cardMat;
   cv.Mat? grayCard;
-  cv.Mat? lap;
 
   try {
     final previewIsPortrait = input.previewAspectRatio < 1.0;
@@ -658,9 +720,7 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
     cardMat = cropOutcome.cardMat;
 
     grayCard = cv.cvtColor(cardMat, cv.COLOR_BGR2GRAY);
-    lap = cv.laplacian(grayCard, cv.MatType.CV_64F);
-    final (_, stddev) = cv.meanStdDev(lap);
-    final sharpnessScore = stddev.val1 * stddev.val1;
+    final sharpnessScore = _computeLaplacianSharpness(grayCard);
     final isBlurry = sharpnessScore < input.sharpnessThreshold;
 
     final activeRoiRect = input.mode == ScanMode.graded
@@ -689,6 +749,7 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
 
       final slabCrop = grayCard.region(activeRoiRect);
       try {
+        final topStripSharpness = _computeLaplacianSharpness(slabCrop);
         final normalizedSlab = _normalizeRoiMat(slabCrop);
         try {
           final slabBarcodePayload = _matToPayload(normalizedSlab);
@@ -728,6 +789,8 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
             roiMeanLuma: slabTriPass.meanLuminance,
             roiIsDark:
                 slabTriPass.meanLuminance < kDarkRoiMeanLuminanceThreshold,
+            topCandidateContours: cropOutcome.topCandidates,
+            topStripSharpness: topStripSharpness,
             debugGeometry: debugGeometry,
             croppedCardJpegPath: croppedCardJpegPath,
             slabBarcodePayload: slabBarcodePayload,
@@ -755,6 +818,8 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
 
     cv.Mat? topResized;
     try {
+      final topStripSharpness = _computeLaplacianSharpness(topCrop);
+      final bottomStripSharpness = _computeLaplacianSharpness(bottomCrop);
       final zoneGlareRatios = Map<String, double>.unmodifiable({
         'topStrip': _computeMatGlareRatio(topCrop),
         'bottomLeft': _computeMatGlareRatio(blCrop),
@@ -819,6 +884,9 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
           brIsDark: bottomRightCorner.isDark,
           roiIsDark:
               bottomTriPass.meanLuminance < kDarkRoiMeanLuminanceThreshold,
+          topCandidateContours: cropOutcome.topCandidates,
+          topStripSharpness: topStripSharpness,
+          bottomStripSharpness: bottomStripSharpness,
           debugGeometry: debugGeometry,
           croppedCardJpegPath: croppedCardJpegPath,
           topStrip: topPayload,
@@ -839,7 +907,6 @@ PreprocessedPhotoResult _processPhotoInIsolate(CapturedPhotoInput input) {
       topCrop.dispose();
     }
   } finally {
-    lap?.dispose();
     grayCard?.dispose();
     cardMat?.dispose();
     if (fallbackRotated != null && !identical(fallbackRotated, decoded)) {
@@ -858,6 +925,7 @@ class _AutoCropOutcome {
     required this.guideRect,
     required this.searchRect,
     required this.fallbackRect,
+    this.topCandidates = const [],
     this.areaFraction,
     this.aspectRatio,
     this.warpMinEdgeRatio,
@@ -873,12 +941,369 @@ class _AutoCropOutcome {
   final PixelRect guideRect;
   final PixelRect searchRect;
   final PixelRect fallbackRect;
+  final List<CandidateContourDiag> topCandidates;
   final double? areaFraction;
   final double? aspectRatio;
   final double? warpMinEdgeRatio;
   final double? warpMinCornerAngleDeg;
   final double? warpMaxCornerAngleDeg;
   final List<List<double>>? warpQuadInSearch;
+}
+
+class _EvaluatedSearchContour {
+  const _EvaluatedSearchContour({
+    required this.contourIndex,
+    required this.diag,
+    this.orderedQuadInSearch,
+    this.outW,
+    this.outH,
+    this.minEdgeRatio,
+    this.minAngleDeg,
+    this.maxAngleDeg,
+  });
+
+  final int contourIndex;
+  final CandidateContourDiag diag;
+  final List<cv.Point2f>? orderedQuadInSearch;
+  final int? outW;
+  final int? outH;
+  final double? minEdgeRatio;
+  final double? minAngleDeg;
+  final double? maxAngleDeg;
+}
+
+class _SearchContourAnalysis {
+  const _SearchContourAnalysis({
+    required this.small,
+    required this.edges,
+    required this.contours,
+    required this.hierarchy,
+    required this.evaluated,
+    required this.winner,
+    required this.searchArea,
+  });
+
+  final cv.Mat small;
+  final cv.Mat edges;
+  final cv.Contours contours;
+  final cv.VecVec4i hierarchy;
+  final List<_EvaluatedSearchContour> evaluated;
+  final _EvaluatedSearchContour? winner;
+  final int searchArea;
+
+  void dispose() {
+    hierarchy.dispose();
+    contours.dispose();
+    edges.dispose();
+    small.dispose();
+  }
+}
+
+double _computeLaplacianSharpness(cv.Mat gray) {
+  final lap = cv.laplacian(gray, cv.MatType.CV_64F);
+  try {
+    final (_, stddev) = cv.meanStdDev(lap);
+    return stddev.val1 * stddev.val1;
+  } finally {
+    lap.dispose();
+  }
+}
+
+_SearchContourAnalysis _inspectSearchContours({
+  required cv.Mat searchMat,
+  required ScanMode mode,
+  int collectTopN = 3,
+}) {
+  final workW = math.min(kAutoCropWorkWidthPx, searchMat.cols);
+  final scale = workW / searchMat.cols;
+  final workH = math.max(16, (searchMat.rows * scale).round());
+
+  final small = workW < searchMat.cols
+      ? cv.resize(searchMat, (workW, workH), interpolation: cv.INTER_AREA)
+      : searchMat.clone();
+  final gray = cv.cvtColor(small, cv.COLOR_BGR2GRAY);
+  final blurred = cv.gaussianBlur(gray, (5, 5), 0);
+  final edges = cv.canny(blurred, 50, 150);
+  final closeKernel = cv.getStructuringElement(cv.MORPH_RECT, (5, 5));
+  final closed = cv.morphologyEx(edges, cv.MORPH_CLOSE, closeKernel);
+
+  final (contours, hierarchy) = cv.findContours(
+    closed,
+    cv.RETR_EXTERNAL,
+    cv.CHAIN_APPROX_SIMPLE,
+  );
+
+  gray.dispose();
+  blurred.dispose();
+  closeKernel.dispose();
+  closed.dispose();
+
+  final searchArea = workW * workH;
+  final minArea = searchArea * kAutoCropMinAreaFraction;
+  final minAspect = mode == ScanMode.graded ? 0.50 : 0.58;
+  final maxAspect = mode == ScanMode.graded ? 0.72 : 0.82;
+
+  final indexedAreas = [
+    for (var i = 0; i < contours.length; i++)
+      (index: i, area: cv.contourArea(contours[i])),
+  ]..sort((a, b) => b.area.compareTo(a.area));
+
+  final evaluated = <_EvaluatedSearchContour>[];
+  _EvaluatedSearchContour? winner;
+
+  for (var rankIdx = 0; rankIdx < indexedAreas.length; rankIdx++) {
+    final entry = indexedAreas[rankIdx];
+    final area = entry.area;
+    if (rankIdx >= collectTopN && area < minArea) {
+      break;
+    }
+
+    final contour = contours[entry.index];
+    final areaFraction = searchArea > 0 ? area / searchArea : 0.0;
+    final peri = cv.arcLength(contour, true);
+    final approx = cv.approxPolyDP(contour, 0.02 * peri, true);
+    final vertexCount = approx.length;
+
+    double? bboxAspect;
+    if (approx.isNotEmpty) {
+      var minX = approx[0].x;
+      var maxX = approx[0].x;
+      var minY = approx[0].y;
+      var maxY = approx[0].y;
+      for (final pt in approx) {
+        if (pt.x < minX) minX = pt.x;
+        if (pt.x > maxX) maxX = pt.x;
+        if (pt.y < minY) minY = pt.y;
+        if (pt.y > maxY) maxY = pt.y;
+      }
+      final bh = maxY - minY;
+      if (bh > 0) {
+        bboxAspect = (maxX - minX) / bh;
+      }
+    }
+
+    List<cv.Point2f>? rawPts;
+    try {
+      if (area >= minArea) {
+        if (approx.length == 4) {
+          rawPts = [
+            for (final pt in approx) cv.Point2f(pt.x / scale, pt.y / scale),
+          ];
+        } else if (approx.length >= 4) {
+          final minRect = cv.minAreaRect(contour);
+          final rectArea = minRect.size.width * minRect.size.height;
+          if (rectArea > 0 && area / rectArea >= 0.72) {
+            final boxPts = minRect.points;
+            try {
+              rawPts = [
+                for (final pt in boxPts) cv.Point2f(pt.x / scale, pt.y / scale),
+              ];
+            } finally {
+              boxPts.dispose();
+            }
+          }
+          minRect.dispose();
+        }
+      }
+    } finally {
+      approx.dispose();
+    }
+
+    final rank = rankIdx + 1;
+    if (area < minArea) {
+      evaluated.add(
+        _EvaluatedSearchContour(
+          contourIndex: entry.index,
+          diag: CandidateContourDiag(
+            rank: rank,
+            areaFraction: areaFraction,
+            aspectRatio: bboxAspect,
+            vertexCount: vertexCount,
+            accepted: false,
+            reason: 'area_too_small',
+          ),
+        ),
+      );
+      continue;
+    }
+
+    if (rawPts == null || rawPts.length != 4) {
+      evaluated.add(
+        _EvaluatedSearchContour(
+          contourIndex: entry.index,
+          diag: CandidateContourDiag(
+            rank: rank,
+            areaFraction: areaFraction,
+            aspectRatio: bboxAspect,
+            vertexCount: vertexCount,
+            accepted: false,
+            reason: 'quad_rejected',
+          ),
+        ),
+      );
+      continue;
+    }
+
+    final ordered = _orderQuadCorners(rawPts);
+    if (ordered == null) {
+      evaluated.add(
+        _EvaluatedSearchContour(
+          contourIndex: entry.index,
+          diag: CandidateContourDiag(
+            rank: rank,
+            areaFraction: areaFraction,
+            aspectRatio: bboxAspect,
+            vertexCount: vertexCount,
+            accepted: false,
+            reason: 'quad_rejected',
+          ),
+        ),
+      );
+      continue;
+    }
+
+    final (tl, tr, br, bl) = ordered;
+    final topW = _dist2f(tl, tr);
+    final bottomW = _dist2f(bl, br);
+    final leftH = _dist2f(tl, bl);
+    final rightH = _dist2f(tr, br);
+    final detectedW = math.max(topW, bottomW);
+    final detectedH = math.max(leftH, rightH);
+    final quadAspect = detectedH > 0 ? detectedW / detectedH : bboxAspect;
+
+    if (detectedW < 80 || detectedH < 100) {
+      evaluated.add(
+        _EvaluatedSearchContour(
+          contourIndex: entry.index,
+          diag: CandidateContourDiag(
+            rank: rank,
+            areaFraction: areaFraction,
+            aspectRatio: quadAspect,
+            vertexCount: vertexCount,
+            accepted: false,
+            reason: 'min_size',
+          ),
+        ),
+      );
+      continue;
+    }
+
+    final aspect = detectedW / detectedH;
+    if (aspect < minAspect || aspect > maxAspect) {
+      evaluated.add(
+        _EvaluatedSearchContour(
+          contourIndex: entry.index,
+          diag: CandidateContourDiag(
+            rank: rank,
+            areaFraction: areaFraction,
+            aspectRatio: aspect,
+            vertexCount: vertexCount,
+            accepted: false,
+            reason: 'aspect_out_of_range',
+          ),
+        ),
+      );
+      continue;
+    }
+
+    if (winner != null) {
+      evaluated.add(
+        _EvaluatedSearchContour(
+          contourIndex: entry.index,
+          diag: CandidateContourDiag(
+            rank: rank,
+            areaFraction: areaFraction,
+            aspectRatio: aspect,
+            vertexCount: vertexCount,
+            accepted: false,
+            reason: 'smaller_than_best',
+          ),
+        ),
+      );
+      continue;
+    }
+
+    final wRatio = math.min(topW, bottomW) / math.max(1e-6, detectedW);
+    final hRatio = math.min(leftH, rightH) / math.max(1e-6, detectedH);
+    final (minAngle, maxAngle) = _computeCornerAnglesDeg([tl, tr, br, bl]);
+    final outW = detectedW.round().clamp(32, searchMat.cols);
+    final outH = detectedH.round().clamp(32, searchMat.rows);
+
+    final acceptedEval = _EvaluatedSearchContour(
+      contourIndex: entry.index,
+      diag: CandidateContourDiag(
+        rank: rank,
+        areaFraction: areaFraction,
+        aspectRatio: aspect,
+        vertexCount: vertexCount,
+        accepted: true,
+        reason: 'accepted',
+      ),
+      orderedQuadInSearch: [tl, tr, br, bl],
+      outW: outW,
+      outH: outH,
+      minEdgeRatio: math.min(wRatio, hRatio),
+      minAngleDeg: minAngle,
+      maxAngleDeg: maxAngle,
+    );
+    winner = acceptedEval;
+    evaluated.add(acceptedEval);
+  }
+
+  return _SearchContourAnalysis(
+    small: small,
+    edges: edges,
+    contours: contours,
+    hierarchy: hierarchy,
+    evaluated: evaluated,
+    winner: winner,
+    searchArea: searchArea,
+  );
+}
+
+void _drawSearchContoursOverlay(
+  cv.Mat contourOverlay,
+  _SearchContourAnalysis analysis,
+) {
+  final rejectedPalette = [
+    cv.Scalar(0, 0, 255, 255),
+    cv.Scalar(0, 165, 255, 255),
+    cv.Scalar(0, 255, 255, 255),
+  ];
+  final maxToDraw = math.min(5, analysis.evaluated.length);
+  for (var i = 0; i < maxToDraw; i++) {
+    final item = analysis.evaluated[i];
+    final diag = item.diag;
+    final color = diag.accepted
+        ? cv.Scalar(0, 255, 0, 255)
+        : (i < rejectedPalette.length
+            ? rejectedPalette[i]
+            : cv.Scalar(180, 180, 180, 255));
+    cv.drawContours(
+      contourOverlay,
+      analysis.contours,
+      item.contourIndex,
+      color,
+      thickness: diag.accepted ? 3 : 2,
+      hierarchy: analysis.hierarchy,
+      maxLevel: 0,
+    );
+    final ar = diag.aspectRatio != null
+        ? diag.aspectRatio!.toStringAsFixed(2)
+        : 'na';
+    final label =
+        '#${diag.rank} a=${diag.areaFraction.toStringAsFixed(2)} ar=$ar v=${diag.vertexCount} ${diag.reason}';
+    final y = (22 + i * 20).clamp(18, math.max(18, contourOverlay.rows - 6));
+    cv.putText(
+      contourOverlay,
+      label,
+      cv.Point(8, y.toInt()),
+      cv.FONT_HERSHEY_SIMPLEX,
+      0.45,
+      color,
+      thickness: 1,
+    );
+  }
 }
 
 _AutoCropOutcome _detectCardBoundaryOrFallback({
@@ -913,153 +1338,31 @@ _AutoCropOutcome _detectCardBoundaryOrFallback({
   final fallbackPixelRect = _cvToPixelRect(fallbackRect);
 
   final searchMat = upright.region(searchRect);
-  cv.Mat? small;
-  cv.Mat? gray;
-  cv.Mat? blurred;
-  cv.Mat? edges;
-  cv.Mat? closeKernel;
-  cv.Mat? closed;
-  cv.Contours? contours;
-  cv.VecVec4i? hierarchy;
+  final analysis = _inspectSearchContours(
+    searchMat: searchMat,
+    mode: mode,
+  );
 
   try {
-    final workW = math.min(kAutoCropWorkWidthPx, searchMat.cols);
-    final scale = workW / searchMat.cols;
-    final workH = math.max(16, (searchMat.rows * scale).round());
+    final topCandidates = analysis.evaluated
+        .take(3)
+        .map((e) => e.diag)
+        .toList(growable: false);
+    final winner = analysis.winner;
 
-    small = workW < searchMat.cols
-        ? cv.resize(searchMat, (workW, workH), interpolation: cv.INTER_AREA)
-        : searchMat.clone();
-    gray = cv.cvtColor(small, cv.COLOR_BGR2GRAY);
-    blurred = cv.gaussianBlur(gray, (5, 5), 0);
-    edges = cv.canny(blurred, 50, 150);
-    closeKernel = cv.getStructuringElement(cv.MORPH_RECT, (5, 5));
-    closed = cv.morphologyEx(edges, cv.MORPH_CLOSE, closeKernel);
-
-    final (foundContours, foundHierarchy) = cv.findContours(
-      closed,
-      cv.RETR_EXTERNAL,
-      cv.CHAIN_APPROX_SIMPLE,
-    );
-    contours = foundContours;
-    hierarchy = foundHierarchy;
-
-    final searchArea = workW * workH;
-    final minArea = searchArea * kAutoCropMinAreaFraction;
-    final minAspect = mode == ScanMode.graded ? 0.50 : 0.58;
-    final maxAspect = mode == ScanMode.graded ? 0.72 : 0.82;
-
-    double bestArea = 0;
-    List<cv.Point2f>? bestOrderedQuad;
-    int bestOutW = 0;
-    int bestOutH = 0;
-    double? bestMinEdgeRatio;
-    double? bestMinAngle;
-    double? bestMaxAngle;
-
-    double largestRejectedArea = -1;
-    String fallbackReason = contours.isEmpty ? 'no_contours' : 'area_too_small';
-    double? largestRejectedAreaFraction;
-    double? largestRejectedAspect;
-
-    void recordRejection(double area, String reason, {double? aspect}) {
-      if (area > largestRejectedArea) {
-        largestRejectedArea = area;
-        fallbackReason = reason;
-        largestRejectedAreaFraction = searchArea > 0 ? area / searchArea : null;
-        largestRejectedAspect = aspect;
-      }
-    }
-
-    for (var i = 0; i < contours.length; i++) {
-      final contour = contours[i];
-      final area = cv.contourArea(contour);
-      if (area < minArea) {
-        recordRejection(area, 'area_too_small');
-        continue;
-      }
-      if (area <= bestArea) {
-        continue;
-      }
-
-      final peri = cv.arcLength(contour, true);
-      final approx = cv.approxPolyDP(contour, 0.02 * peri, true);
-      List<cv.Point2f>? rawPts;
-
-      try {
-        if (approx.length == 4) {
-          rawPts = [
-            for (final pt in approx) cv.Point2f(pt.x / scale, pt.y / scale),
-          ];
-        } else if (approx.length >= 4) {
-          final minRect = cv.minAreaRect(contour);
-          final rectArea = minRect.size.width * minRect.size.height;
-          if (rectArea > 0 && area / rectArea >= 0.72) {
-            final boxPts = minRect.points;
-            try {
-              rawPts = [
-                for (final pt in boxPts) cv.Point2f(pt.x / scale, pt.y / scale),
-              ];
-            } finally {
-              boxPts.dispose();
-            }
-          }
-          minRect.dispose();
-        }
-      } finally {
-        approx.dispose();
-      }
-
-      if (rawPts == null || rawPts.length != 4) {
-        recordRejection(area, 'quad_rejected');
-        continue;
-      }
-
-      final ordered = _orderQuadCorners(rawPts);
-      if (ordered == null) {
-        recordRejection(area, 'quad_rejected');
-        continue;
-      }
-
-      final (tl, tr, br, bl) = ordered;
-      final topW = _dist2f(tl, tr);
-      final bottomW = _dist2f(bl, br);
-      final leftH = _dist2f(tl, bl);
-      final rightH = _dist2f(tr, br);
-      final detectedW = math.max(topW, bottomW);
-      final detectedH = math.max(leftH, rightH);
-
-      if (detectedW < 80 || detectedH < 100) {
-        recordRejection(area, 'min_size');
-        continue;
-      }
-
-      final aspect = detectedW / detectedH;
-      if (aspect < minAspect || aspect > maxAspect) {
-        recordRejection(area, 'aspect_out_of_range', aspect: aspect);
-        continue;
-      }
-
-      final wRatio = math.min(topW, bottomW) / math.max(1e-6, detectedW);
-      final hRatio = math.min(leftH, rightH) / math.max(1e-6, detectedH);
-      final (minAngle, maxAngle) = _computeCornerAnglesDeg([tl, tr, br, bl]);
-
-      bestArea = area;
-      bestOrderedQuad = [tl, tr, br, bl];
-      bestOutW = detectedW.round().clamp(32, searchMat.cols);
-      bestOutH = detectedH.round().clamp(32, searchMat.rows);
-      bestMinEdgeRatio = math.min(wRatio, hRatio);
-      bestMinAngle = minAngle;
-      bestMaxAngle = maxAngle;
-    }
-
-    if (bestOrderedQuad != null) {
-      final srcVec = cv.VecPoint2f.fromList(bestOrderedQuad);
+    if (winner != null &&
+        winner.orderedQuadInSearch != null &&
+        winner.outW != null &&
+        winner.outH != null) {
+      final srcVec = cv.VecPoint2f.fromList(winner.orderedQuadInSearch!);
       final dstVec = cv.VecPoint2f.fromList([
         cv.Point2f(0, 0),
-        cv.Point2f((bestOutW - 1).toDouble(), 0),
-        cv.Point2f((bestOutW - 1).toDouble(), (bestOutH - 1).toDouble()),
-        cv.Point2f(0, (bestOutH - 1).toDouble()),
+        cv.Point2f((winner.outW! - 1).toDouble(), 0),
+        cv.Point2f(
+          (winner.outW! - 1).toDouble(),
+          (winner.outH! - 1).toDouble(),
+        ),
+        cv.Point2f(0, (winner.outH! - 1).toDouble()),
       ]);
       cv.Mat? transform;
       try {
@@ -1067,7 +1370,7 @@ _AutoCropOutcome _detectCardBoundaryOrFallback({
         final warped = cv.warpPerspective(
           searchMat,
           transform,
-          (bestOutW, bestOutH),
+          (winner.outW!, winner.outH!),
           flags: cv.INTER_LINEAR,
           borderMode: cv.BORDER_REPLICATE,
         );
@@ -1079,13 +1382,14 @@ _AutoCropOutcome _detectCardBoundaryOrFallback({
           guideRect: guidePixelRect,
           searchRect: searchPixelRect,
           fallbackRect: fallbackPixelRect,
-          areaFraction: searchArea > 0 ? bestArea / searchArea : null,
-          aspectRatio: bestOutH > 0 ? bestOutW / bestOutH : null,
-          warpMinEdgeRatio: bestMinEdgeRatio,
-          warpMinCornerAngleDeg: bestMinAngle,
-          warpMaxCornerAngleDeg: bestMaxAngle,
+          topCandidates: topCandidates,
+          areaFraction: winner.diag.areaFraction,
+          aspectRatio: winner.diag.aspectRatio,
+          warpMinEdgeRatio: winner.minEdgeRatio,
+          warpMinCornerAngleDeg: winner.minAngleDeg,
+          warpMaxCornerAngleDeg: winner.maxAngleDeg,
           warpQuadInSearch: [
-            for (final pt in bestOrderedQuad) [pt.x, pt.y],
+            for (final pt in winner.orderedQuadInSearch!) [pt.x, pt.y],
           ],
         );
       } finally {
@@ -1095,6 +1399,15 @@ _AutoCropOutcome _detectCardBoundaryOrFallback({
       }
     }
 
+    final largestRejected = analysis.evaluated.isNotEmpty
+        ? analysis.evaluated.first.diag
+        : null;
+    final fallbackReason = largestRejected?.reason ?? 'no_contours';
+    final fallbackAspect =
+        fallbackReason == 'aspect_out_of_range'
+            ? largestRejected?.aspectRatio
+            : null;
+
     return _AutoCropOutcome(
       cardMat: upright.region(fallbackRect),
       autoCropped: false,
@@ -1103,18 +1416,12 @@ _AutoCropOutcome _detectCardBoundaryOrFallback({
       guideRect: guidePixelRect,
       searchRect: searchPixelRect,
       fallbackRect: fallbackPixelRect,
-      areaFraction: largestRejectedAreaFraction,
-      aspectRatio: largestRejectedAspect,
+      topCandidates: topCandidates,
+      areaFraction: largestRejected?.areaFraction,
+      aspectRatio: fallbackAspect,
     );
   } finally {
-    hierarchy?.dispose();
-    contours?.dispose();
-    closed?.dispose();
-    closeKernel?.dispose();
-    edges?.dispose();
-    blurred?.dispose();
-    gray?.dispose();
-    small?.dispose();
+    analysis.dispose();
     searchMat.dispose();
   }
 }
