@@ -123,6 +123,7 @@ class CardScanPipeline {
     required bool forcePaddleForBottom,
   }) async {
     final topPayload = preprocessed.topStrip!;
+    final topTriPass = preprocessed.topStripTriPass;
     final blCorner = preprocessed.bottomLeftCorner!;
     final brCorner = preprocessed.bottomRightCorner!;
     final wideTriPass = preprocessed.bottomStripTriPass;
@@ -167,6 +168,67 @@ class CardScanPipeline {
       }
     }
     recordRepairs(topData.repairs);
+
+    var resolvedCardName = topData.cardName;
+    var resolvedCardNameSource = resolvedCardName != null
+        ? (topData.repairs.contains('inferred_tag_team_gx')
+            ? 'rule_inferred'
+            : 'ocr_raw')
+        : null;
+    var resolvedHp = topData.hp;
+    var resolvedHpSource = resolvedHp != null ? 'ocr_raw' : null;
+
+    void absorbTopCandidate(
+      TopStripData candidate, {
+      required String sourceTag,
+    }) {
+      recordRepairs(candidate.repairs);
+      if (candidate.cardName != null) {
+        final shouldAdoptName = resolvedCardName == null ||
+            (!TopStripParser.hasCardTypeSuffix(resolvedCardName!) &&
+                TopStripParser.hasCardTypeSuffix(candidate.cardName!));
+        if (shouldAdoptName) {
+          resolvedCardName = candidate.cardName;
+          resolvedCardNameSource = candidate.repairs.contains('inferred_tag_team_gx')
+              ? 'rule_inferred'
+              : sourceTag;
+        }
+      }
+      if (resolvedHp == null && candidate.hp != null) {
+        resolvedHp = candidate.hp;
+        resolvedHpSource = sourceTag;
+      }
+    }
+
+    // Step 1b: Multi-pass topStrip fallback only when cardName is missing.
+    if (resolvedCardName == null && topTriPass != null) {
+      final topFallbackQueue = <(String roiKey, String sourceTag, VisionImagePayload img)>[
+        if (topTriPass.meanLuminance < kDarkRoiMeanLuminanceThreshold) ...[
+          ('topStrip(inverted)', 'ocr_inverted', topTriPass.inverted),
+          ('topStrip(clahe)', 'ocr_clahe', topTriPass.clahe),
+        ] else ...[
+          ('topStrip(clahe)', 'ocr_clahe', topTriPass.clahe),
+          ('topStrip(inverted)', 'ocr_inverted', topTriPass.inverted),
+        ],
+      ];
+
+      for (final (roiKey, sourceTag, img) in topFallbackQueue) {
+        ocrPasses += 1;
+        passSequence.add(roiKey);
+        final blocks = await _visionEngine.recognizeText(img);
+        roiTexts[roiKey] = blocks.map((b) => b.text).join(' | ');
+        for (final b in blocks) {
+          rawLines.add(b.text);
+        }
+        absorbTopCandidate(
+          TopStripParser.parse(blocks),
+          sourceTag: sourceTag,
+        );
+        if (resolvedCardName != null && resolvedHp != null) {
+          break;
+        }
+      }
+    }
 
     var activePass = blCorner.pass1Label;
 
@@ -265,20 +327,38 @@ class CardScanPipeline {
       }
     }
 
+    // Dark-corner regulation mark backfill: inverted pass1 often turns dark
+    // white-on-black pills ([F]) into black-outlined graphics, while clahe_raw
+    // reads the letter cleanly.
+    if (numberMatch != null &&
+        regMark == null &&
+        blCorner.isDark &&
+        !passSequence.contains('bottomLeft(${blCorner.pass3Label})')) {
+      final passKey = 'bottomLeft(${blCorner.pass3Label})';
+      ocrPasses += 1;
+      passSequence.add(passKey);
+      final blocks = await _visionEngine.recognizeText(blCorner.pass3);
+      absorbBottomPass(
+        roiKey: passKey,
+        passLabel: blCorner.pass3Label,
+        blocks: blocks,
+      );
+    }
+
     // Rule-box suffix rescue: if topStrip dropped a foil suffix (e.g. V/ex)
     // and bottomLeft stopped early with only a partial rule-box snippet
     // ("your oppone", "is Knocked"), run wide bottomStrip(raw) so rule text is intact.
-    if (topData.cardName != null &&
-        topData.hp != null &&
-        !TopStripParser.hasCardTypeSuffix(topData.cardName!) &&
+    if (resolvedCardName != null &&
+        resolvedHp != null &&
+        !TopStripParser.hasCardTypeSuffix(resolvedCardName!) &&
         wideTriPass != null &&
         !passSequence.contains('bottomStrip(raw)')) {
       final currentBottomTexts = roiTexts.entries
-          .where((e) => e.key != 'topStrip')
+          .where((e) => !e.key.startsWith('topStrip'))
           .map((e) => e.value)
           .toList(growable: false);
       final alreadyInferred = TopStripParser.inferSuffixFromBottomTexts(
-        topData.cardName!,
+        resolvedCardName!,
         currentBottomTexts,
       );
       if (alreadyInferred == null &&
@@ -296,7 +376,7 @@ class CardScanPipeline {
           final blocks = await _visionEngine.recognizeText(img);
           absorbBottomPass(roiKey: roiKey, passLabel: label, blocks: blocks);
           final rescued = TopStripParser.inferSuffixFromBottomTexts(
-            topData.cardName!,
+            resolvedCardName!,
             [roiTexts[roiKey] ?? ''],
           );
           if (rescued != null) {
@@ -311,28 +391,32 @@ class CardScanPipeline {
 
     var paddleOcrMs = 0;
     final paddleEngine = _paddleVisionEngine;
-    if (paddleEngine != null && (numberMatch == null || forcePaddleForBottom)) {
+    if (paddleEngine != null &&
+        (numberMatch == null || forcePaddleForBottom || resolvedCardName == null)) {
       final paddleWatch = Stopwatch()..start();
-      var paddleFoundNumber = false;
+      var paddleFoundNumber = numberMatch != null && !forcePaddleForBottom;
 
-      Future<void> runPaddleCorner(
-        String cornerName,
-        CornerTriPassPayload corner,
+      if (resolvedCardName == null) {
+        ocrPasses += 1;
+        const paddleTopKey = 'paddle_topStrip(raw)';
+        passSequence.add(paddleTopKey);
+        final topPaddleBlocks = await paddleEngine.recognizeText(topPayload);
+        roiTexts[paddleTopKey] =
+            topPaddleBlocks.map((b) => b.text).join(' | ');
+        for (final b in topPaddleBlocks) {
+          rawLines.add(b.text);
+        }
+        absorbTopCandidate(
+          TopStripParser.parse(topPaddleBlocks),
+          sourceTag: paddleSourceTag,
+        );
+      }
+
+      Future<void> runPaddlePasses(
+        List<(String roiKey, VisionImagePayload payload)> passes,
       ) async {
-        final rawPayload = corner.raw ??
-            (corner.pass1Label == 'raw' ? corner.pass1 : corner.pass3);
-        final candidates = <(String label, VisionImagePayload payload)>[
-          ('raw', rawPayload),
-          if (corner.meanLuminance < kDarkCornerLuminanceThreshold)
-            (
-              corner.pass2Label,
-              corner.pass2Label == 'hollow_erode' ? corner.pass2 : corner.pass1,
-            ),
-        ];
-
-        for (final (label, payload) in candidates) {
+        for (final (paddlePassKey, payload) in passes) {
           ocrPasses += 1;
-          final paddlePassKey = 'paddle_$cornerName($label)';
           passSequence.add(paddlePassKey);
           final blocks = await paddleEngine.recognizeText(payload);
           final joined = blocks.map((b) => b.text).join(' ').trim();
@@ -387,27 +471,53 @@ class CardScanPipeline {
         }
       }
 
-      await runPaddleCorner('bottomLeft', blCorner);
-      if (!paddleFoundNumber) {
-        await runPaddleCorner('bottomRight', brCorner);
+      List<(String, VisionImagePayload)> primaryCornerPasses(
+        String cornerName,
+        CornerTriPassPayload corner,
+      ) {
+        final rawPayload = corner.raw ??
+            (corner.pass1Label == 'raw' ? corner.pass1 : corner.pass3);
+        return [
+          ('paddle_$cornerName(raw)', rawPayload),
+          if (corner.meanLuminance < kDarkCornerLuminanceThreshold)
+            (
+              'paddle_$cornerName(${corner.pass2Label})',
+              corner.pass2Label == 'hollow_erode' ? corner.pass2 : corner.pass1,
+            ),
+        ];
+      }
+
+      if (numberMatch == null || forcePaddleForBottom) {
+        await runPaddlePasses(primaryCornerPasses('bottomLeft', blCorner));
+        if (!paddleFoundNumber) {
+          await runPaddlePasses(primaryCornerPasses('bottomRight', brCorner));
+        }
+        if (!paddleFoundNumber) {
+          final secondaryPasses = <(String, VisionImagePayload)>[
+            (
+              'paddle_bottomLeft(${blCorner.isDark ? blCorner.pass3Label : blCorner.pass2Label})',
+              blCorner.isDark ? blCorner.pass3 : blCorner.pass2,
+            ),
+            (
+              'paddle_bottomRight(${brCorner.isDark ? brCorner.pass3Label : brCorner.pass2Label})',
+              brCorner.isDark ? brCorner.pass3 : brCorner.pass2,
+            ),
+            if (wideTriPass != null) ('paddle_bottomStrip(raw)', wideTriPass.rawGray),
+          ];
+          await runPaddlePasses(secondaryPasses);
+        }
       }
 
       paddleWatch.stop();
       paddleOcrMs = paddleWatch.elapsedMilliseconds;
     }
 
-    var resolvedCardName = topData.cardName;
-    var resolvedCardNameSource = resolvedCardName != null
-        ? (topData.repairs.contains('inferred_tag_team_gx')
-            ? 'rule_inferred'
-            : 'ocr_raw')
-        : null;
-    if (resolvedCardName != null && topData.hp != null) {
+    if (resolvedCardName != null && resolvedHp != null) {
       final bottomTexts = roiTexts.entries
-          .where((e) => e.key != 'topStrip')
+          .where((e) => !e.key.startsWith('topStrip') && e.key != 'paddle_topStrip(raw)')
           .map((e) => e.value);
       final inferred = TopStripParser.inferSuffixFromBottomTexts(
-        resolvedCardName,
+        resolvedCardName!,
         bottomTexts,
       );
       if (inferred != null) {
@@ -438,8 +548,8 @@ class CardScanPipeline {
         source: regMarkSource,
       ),
       hp: ExtractedField<int>(
-        value: topData.hp,
-        source: topData.hp != null ? 'ocr_raw' : null,
+        value: resolvedHp,
+        source: resolvedHpSource,
       ),
     );
 

@@ -368,7 +368,7 @@ void main() {
           ];
         }
         if (callIdx == 1) {
-          // 20261203_1044_bottomLeft_pass1_inverted.png
+          // 20261203_1044_bottomLeft_pass1_inverted.png (misses F)
           return const [
             OcrTextBlock(
               text: '108/195 *',
@@ -383,6 +383,32 @@ void main() {
               top: 0.05,
               width: 0.23,
               height: 0.24,
+            ),
+          ];
+        }
+        if (callIdx == 2) {
+          // 20261203_1044_bottomLeft_pass3_clahe_raw.png (regMark F backfill)
+          return const [
+            OcrTextBlock(
+              text: 'F',
+              left: 0.26,
+              top: 0.14,
+              width: 0.07,
+              height: 0.14,
+            ),
+            OcrTextBlock(
+              text: '108/195 *',
+              left: 0.35,
+              top: 0.19,
+              width: 0.24,
+              height: 0.16,
+            ),
+            OcrTextBlock(
+              text: 'your oppane',
+              left: 0.75,
+              top: 0.02,
+              width: 0.23,
+              height: 0.29,
             ),
           ];
         }
@@ -449,9 +475,15 @@ void main() {
       expect(outcome.extractedData.extracted.cardName.source, 'rule_inferred');
       expect(outcome.extractedData.extracted.hp.value, 210);
       expect(outcome.extractedData.extracted.collectorNumber.value, '108/195');
+      expect(outcome.extractedData.extracted.regulationMark.value, 'F');
       expect(
         outcome.debugMetrics.ocrPassSequence,
-        ['topStrip', 'bottomLeft(inverted)', 'bottomStrip(raw)'],
+        [
+          'topStrip',
+          'bottomLeft(inverted)',
+          'bottomLeft(clahe_raw)',
+          'bottomStrip(raw)',
+        ],
       );
     });
 
@@ -476,6 +508,260 @@ void main() {
           const ['When your Pekémon eX is Knocked Out'],
         )?.name,
         'Bellibolt ex',
+      );
+    });
+
+    test('SendAnywhere_069554 Skuntank V: handles "BASIG | SkuntankK) | 2100", Trainer/regional hygiene, and topStrip multi-pass rescue', () async {
+      final parsed069554 = TopStripParser.parse(const [
+        OcrTextBlock(
+          text: 'BASIG',
+          left: 0.08,
+          top: 0.43,
+          width: 0.12,
+          height: 0.08,
+        ),
+        OcrTextBlock(
+          text: 'SkuntankK)',
+          left: 0.22,
+          top: 0.42,
+          width: 0.30,
+          height: 0.17,
+        ),
+        OcrTextBlock(
+          text: '2100',
+          left: 0.72,
+          top: 0.44,
+          width: 0.18,
+          height: 0.20,
+        ),
+      ]);
+      expect(parsed069554.cardName, 'Skuntank');
+      expect(parsed069554.hp, 210);
+      expect(
+        parsed069554.repairs,
+        containsAll(['stripped_holo_k_artifact', 'hp_trailing_symbol_zero']),
+      );
+
+      final trainerParsed = TopStripParser.parse(const [
+        OcrTextBlock(
+          text: 'TRAINER',
+          left: 0.05,
+          top: 0.10,
+          width: 0.25,
+          height: 0.22,
+        ),
+        OcrTextBlock(
+          text: 'SUPPORTER',
+          left: 0.70,
+          top: 0.10,
+          width: 0.25,
+          height: 0.20,
+        ),
+        OcrTextBlock(
+          text: "Boss's Orders",
+          left: 0.08,
+          top: 0.40,
+          width: 0.50,
+          height: 0.18,
+        ),
+      ]);
+      expect(trainerParsed.cardName, "Boss's Orders");
+
+      final regionalParsed = TopStripParser.parse(const [
+        OcrTextBlock(
+          text: 'GalarianMoltresV',
+          left: 0.15,
+          top: 0.35,
+          width: 0.50,
+          height: 0.22,
+        ),
+      ]);
+      expect(regionalParsed.cardName, 'Galarian Moltres V');
+
+      // Multi-pass topStrip rescue when topStrip(raw) misses cardName on dark card.
+      final rescueVision = _ReplayVisionEngine((callIdx, _) {
+        if (callIdx == 0) {
+          return const []; // topStrip(raw) misses completely
+        }
+        if (callIdx == 1) {
+          return const [
+            OcrTextBlock(
+              text: 'F 108/195 *',
+              left: 0.20,
+              top: 0.20,
+              width: 0.40,
+              height: 0.20,
+            ),
+          ];
+        }
+        return const [
+          OcrTextBlock(
+            text: 'Skuntank V',
+            left: 0.20,
+            top: 0.40,
+            width: 0.40,
+            height: 0.20,
+          ),
+          OcrTextBlock(
+            text: 'HP 210',
+            left: 0.72,
+            top: 0.40,
+            width: 0.18,
+            height: 0.20,
+          ),
+        ];
+      });
+
+      final rescueOutcome = await CardScanPipeline(
+        preprocessor: const FramePreprocessor(),
+        visionEngine: rescueVision,
+      ).processCapturedPhoto(
+        CapturedPhotoInput(
+          jpegBytes: _embedCroppedCardInFrameJpeg(
+            '$_fixtureDir/20261203_1044_cropped_card.png',
+          ),
+          previewAspectRatio: 390 / 844,
+          normalizedGuide: const NormalizedRect(
+            left: 0.11,
+            top: 0.17,
+            width: 0.78,
+            height: 0.50,
+          ),
+          mode: ScanMode.raw,
+        ),
+      );
+      expect(rescueOutcome.extractedData.extracted.cardName.value, 'Skuntank V');
+      expect(rescueOutcome.extractedData.extracted.hp.value, 210);
+      expect(
+        rescueOutcome.debugMetrics.ocrPassSequence,
+        contains('topStrip(clahe)'),
+      );
+    });
+
+    test('SendAnywhere_069554 smaller card contour (~0.29 area fraction) auto-crops instead of falling back', () async {
+      // Simulate a card occupying ~72% of the guide (area fraction ~0.29 in searchRect)
+      // matching #1:a=0.29/ar=0.63/v=8 observed in Screenshot_2026-12-03-12-14-02-706.
+      const frameW = 1080;
+      const frameH = 1920;
+      final bytes = Uint8List(frameW * frameH)..fillRange(0, frameW * frameH, 28);
+
+      final guide = FramePreprocessor.computePreviewToFrameCropRect(
+        frameWidth: frameW,
+        frameHeight: frameH,
+        previewAspectRatio: 390 / 844,
+        guide: const NormalizedRect(
+          left: 0.11,
+          top: 0.17,
+          width: 0.78,
+          height: 0.50,
+        ),
+        paddingNormalized: 0.0,
+      );
+      final smallW = (guide.width * 0.58).round();
+      final smallH = (smallW / 0.65).round();
+      final smallX = guide.x + (guide.width - smallW) ~/ 2;
+      final smallY = guide.y + (guide.height - smallH) ~/ 2;
+
+      for (var r = smallY; r < smallY + smallH; r++) {
+        for (var c = smallX; c < smallX + smallW; c++) {
+          final isBorder = r < smallY + 10 ||
+              r >= smallY + smallH - 10 ||
+              c < smallX + 10 ||
+              c >= smallX + smallW - 10;
+          final texture = ((r ~/ 6 + c ~/ 6) % 2 == 0) ? 180 : 210;
+          bytes[r * frameW + c] = isBorder ? 240 : texture;
+        }
+      }
+
+      final gray = cv.Mat.fromList(frameH, frameW, cv.MatType.CV_8UC1, bytes);
+      final bgr = cv.cvtColor(gray, cv.COLOR_GRAY2BGR);
+      late final Uint8List frameJpg;
+      try {
+        final (ok, jpg) = cv.imencode('.jpg', bgr);
+        expect(ok, isTrue);
+        frameJpg = jpg;
+      } finally {
+        bgr.dispose();
+        gray.dispose();
+      }
+
+      final pre = await const FramePreprocessor().preprocessCapturedPhoto(
+        CapturedPhotoInput(
+          jpegBytes: frameJpg,
+          previewAspectRatio: 390 / 844,
+          normalizedGuide: const NormalizedRect(
+            left: 0.11,
+            top: 0.17,
+            width: 0.78,
+            height: 0.50,
+          ),
+          mode: ScanMode.raw,
+        ),
+      );
+      expect(pre.cardAutoCropped, isTrue);
+      expect(pre.autoCropStrategy, 'canny');
+      expect(pre.autoCropAreaFraction, inInclusiveRange(0.20, 0.35));
+    });
+
+    test('SendAnywhere_938634 Skuntank V on textured wood auto-crops via Lab Otsu, keeps fallback strictly inside guideRect, and parses "EASIIG | SkuntankS -2100"', () async {
+      final parsed938634 = TopStripParser.parse(const [
+        OcrTextBlock(
+          text: 'EASIIG',
+          left: 0.08,
+          top: 0.43,
+          width: 0.14,
+          height: 0.08,
+        ),
+        OcrTextBlock(
+          text: 'SkuntankS -2100',
+          left: 0.22,
+          top: 0.42,
+          width: 0.65,
+          height: 0.17,
+        ),
+      ]);
+      expect(parsed938634.cardName, 'Skuntank');
+      expect(parsed938634.hp, 210);
+      expect(
+        parsed938634.repairs,
+        containsAll(['stripped_holo_k_artifact', 'split_trailing_hp', 'hp_trailing_symbol_zero']),
+      );
+
+      // Embed 20261203_1224_cropped_card.png inside guideRect -> Lab b* Otsu locks onto the card itself.
+      final pre = await const FramePreprocessor().preprocessCapturedPhoto(
+        CapturedPhotoInput(
+          jpegBytes: _embedCroppedCardInFrameJpeg(
+            'test/scanner/fixtures/sendanywhere_938634/20261203_1224_cropped_card.png',
+          ),
+          previewAspectRatio: 390 / 844,
+          normalizedGuide: const NormalizedRect(
+            left: 0.11,
+            top: 0.17,
+            width: 0.78,
+            height: 0.50,
+          ),
+          mode: ScanMode.raw,
+        ),
+      );
+
+      expect(pre.cardAutoCropped, isTrue);
+      expect(pre.autoCropStrategy, 'lab_b_otsu_inv');
+      expect(pre.blIsDark, isTrue);
+      expect(
+        pre.debugGeometry!.fallbackRect.x,
+        pre.debugGeometry!.guideRect.x,
+      );
+      expect(
+        pre.debugGeometry!.fallbackRect.y,
+        pre.debugGeometry!.guideRect.y,
+      );
+      expect(
+        pre.debugGeometry!.fallbackRect.width,
+        pre.debugGeometry!.guideRect.width,
+      );
+      expect(
+        pre.debugGeometry!.fallbackRect.height,
+        pre.debugGeometry!.guideRect.height,
       );
     });
   });

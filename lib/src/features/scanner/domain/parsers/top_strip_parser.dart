@@ -8,7 +8,7 @@ class TopStripParser {
   const TopStripParser._();
 
   static final RegExp _exactIgnoredKeywords = RegExp(
-    r'^(?:BASIC|STAGE\s*[12]|VSTAR|VMAX|RESTORED|MEGA|TAG\s*TEAM|LV\.?\s*X|BREAK|EVOLVES\s+FROM\b.*)$',
+    r'^(?:BASIC|STAGE\s*[12]|VSTAR|VMAX|RESTORED|MEGA|TAG\s*TEAM|LV\.?\s*X|BREAK|TRAINER|SUPPORTER|ITEM|STADIUM|POK[EÉ]MON\s*TOOL|ACE\s*SPEC|ANCIENT|FUTURE|TERA|(?:BASIC|SPECIAL)?\s*ENERGY|EVOLVES\s+FROM\b.*)$',
     caseSensitive: false,
   );
 
@@ -471,7 +471,10 @@ class TopStripParser {
     void Function(Iterable<String>) addRepairs, {
     bool isTagTeam = false,
   }) {
-    var result = name.replaceAll(RegExp(r'\s*&\s*'), ' & ').trim();
+    var result = name
+        .replaceAll(RegExp(r'\s*&\s*'), ' & ')
+        .replaceAll(RegExp(r'[\)\]\},.]+$'), '')
+        .trim();
 
     final fixedAlolan = result.replaceAllMapped(
       RegExp(r'(^|\s)(?:lolan|Aolan)(?=[A-Z\s]|$)'),
@@ -481,6 +484,11 @@ class TopStripParser {
       result = fixedAlolan.replaceAll(RegExp(r'\s+'), ' ').trim();
       addRepairs(const ['alolan_ocr_repair']);
     }
+
+    result = result.replaceAllMapped(
+      RegExp(r'\b(Alolan|Galarian|Hisuian|Paldean)([A-Z][a-z]+)'),
+      (m) => '${m.group(1)} ${m.group(2)}',
+    );
 
     final exVariantMatch = _fusedExVariantsPattern.firstMatch(result);
     final singleXMatch =
@@ -506,6 +514,14 @@ class TopStripParser {
         if (gxMatch != null) {
           result = '${gxMatch.group(1)!}-${gxMatch.group(2)!}';
           addRepairs(const ['fused_card_suffix']);
+        } else {
+          // Foil V + starburst holo rays sometimes OCR as a stray uppercase `K` or `S`
+          // fused onto lowercase letters (e.g. `SkuntankK)` / `SkuntankS` -> `Skuntank`).
+          final strayHoloSuffix = RegExp(r'^(.+?[a-z]{3,})[KS]$').firstMatch(result);
+          if (strayHoloSuffix != null) {
+            result = strayHoloSuffix.group(1)!;
+            addRepairs(const ['stripped_holo_k_artifact']);
+          }
         }
       }
     }

@@ -160,6 +160,7 @@ Uint8List _buildZoneGlareJpeg({
       width: 0.78,
       height: 0.50,
     ),
+    paddingNormalized: kCardFallbackPaddingNormalized,
   );
   final gx0 = guideRect.x + (guideRect.width * glareLeftPct).round();
   final gy0 = guideRect.y + (guideRect.height * glareTopPct).round();

@@ -50,30 +50,35 @@ void main() {
       expect(match.denominator, 236);
     });
 
-    test('supports additional cued slashless and fused leading junk variants', () {
-      final cuedF = CollectorNumberParser.parse('F 108 195');
-      expect(cuedF?.formatted, '108/195');
+    test(
+      'supports additional cued slashless and fused leading junk variants',
+      () {
+        final cuedF = CollectorNumberParser.parse('F 108 195');
+        expect(cuedF?.formatted, '108/195');
 
-      final cuedPal = CollectorNumberParser.parse('G PAL EN 237 193');
-      expect(cuedPal?.formatted, '237/193');
+        final cuedPal = CollectorNumberParser.parse('G PAL EN 237 193');
+        expect(cuedPal?.formatted, '237/193');
 
-      final cuedIllus = CollectorNumberParser.parse('Illus.foo 108 195');
-      expect(cuedIllus?.formatted, '108/195');
+        final cuedIllus = CollectorNumberParser.parse('Illus.foo 108 195');
+        expect(cuedIllus?.formatted, '108/195');
 
-      final slashedFused = CollectorNumberParser.parse('0108/195 *');
-      expect(slashedFused?.formatted, '108/195');
-      expect(slashedFused?.numerator, '108');
-      expect(slashedFused?.denominator, 195);
-      expect(slashedFused?.repairs, contains('fused_leading_junk'));
+        final slashedFused = CollectorNumberParser.parse('0108/195 *');
+        expect(slashedFused?.formatted, '108/195');
+        expect(slashedFused?.numerator, '108');
+        expect(slashedFused?.denominator, 195);
+        expect(slashedFused?.repairs, contains('fused_leading_junk'));
 
-      final vfAttachedStar = CollectorNumberParser.parse('VF 108 195* yur appand');
-      expect(vfAttachedStar, isNotNull);
-      expect(vfAttachedStar!.formatted, '108/195');
-      expect(vfAttachedStar.numerator, '108');
-      expect(vfAttachedStar.denominator, 195);
-      expect(vfAttachedStar.regulationMarkHint, isNull);
-      expect(vfAttachedStar.repairs, contains('slashless_cue_fallback'));
-    });
+        final vfAttachedStar = CollectorNumberParser.parse(
+          'VF 108 195* yur appand',
+        );
+        expect(vfAttachedStar, isNotNull);
+        expect(vfAttachedStar!.formatted, '108/195');
+        expect(vfAttachedStar.numerator, '108');
+        expect(vfAttachedStar.denominator, 195);
+        expect(vfAttachedStar.regulationMarkHint, isNull);
+        expect(vfAttachedStar.repairs, contains('slashless_cue_fallback'));
+      },
+    );
 
     test('rejects uncued number pairs, rule-box text only, copyright/damage numbers, and empty strings', () {
       const negativeInputs = <String>[
@@ -104,11 +109,15 @@ void main() {
 
   group('Phase 4 Regression Corpus — Bottom Metadata & Slab Set Code (4B)', () {
     test('Skuntank V rule-box leaks reject YUR and VF set codes and invent no reg mark', () {
-      final meta1 = CollectorNumberParser.parseBottomMetadata('0108 195 * yur oppan');
+      final meta1 = CollectorNumberParser.parseBottomMetadata(
+        '0108 195 * yur oppan',
+      );
       expect(meta1.setCode, isNull);
       expect(meta1.regulationMark, isNull);
 
-      final meta2 = CollectorNumberParser.parseBottomMetadata('VF 108 195* yur appand');
+      final meta2 = CollectorNumberParser.parseBottomMetadata(
+        'VF 108 195* yur appand',
+      );
       expect(meta2.setCode, isNull);
       expect(meta2.regulationMark, isNull);
     });
@@ -121,13 +130,17 @@ void main() {
       expect(meta.regulationMark, 'G');
       expect(meta.repairs, contains('set_code_en_suffix_strip'));
 
-      final cleanPal = CollectorNumberParser.parseBottomMetadata('PAL EN 237/193');
+      final cleanPal = CollectorNumberParser.parseBottomMetadata(
+        'PAL EN 237/193',
+      );
       expect(cleanPal.setCode, 'PAL');
       expect(cleanPal.regulationMark, isNull);
 
       const knockedPaln = 'tlus. PLANETA Yomashito c PALN 237/193 is Knocked';
       expect(CollectorNumberParser.parse(knockedPaln)?.formatted, '237/193');
-      final inferredMeta = CollectorNumberParser.parseBottomMetadata(knockedPaln);
+      final inferredMeta = CollectorNumberParser.parseBottomMetadata(
+        knockedPaln,
+      );
       expect(inferredMeta.setCode, 'PAL');
       expect(inferredMeta.regulationMark, 'G');
       expect(
@@ -168,46 +181,43 @@ void main() {
     });
 
     test('SlabLabelParser extracts setCode from <SET> EN/JP without inventing regulationMark', () {
-      final parsed = SlabLabelParser.parseBlocks(
-        const [
-          OcrTextBlock(
-            text: 'PSA',
-            left: 0.72,
-            top: 0.08,
-            width: 0.20,
-            height: 0.14,
-          ),
-          OcrTextBlock(
-            text: '2023 POKEMON PAL EN',
-            left: 0.05,
-            top: 0.10,
-            width: 0.56,
-            height: 0.14,
-          ),
-          OcrTextBlock(
-            text: 'BELLIBOLT EX',
-            left: 0.05,
-            top: 0.30,
-            width: 0.50,
-            height: 0.16,
-          ),
-          OcrTextBlock(
-            text: '#237',
-            left: 0.05,
-            top: 0.52,
-            width: 0.20,
-            height: 0.14,
-          ),
-          OcrTextBlock(
-            text: 'GEM MT 10',
-            left: 0.68,
-            top: 0.42,
-            width: 0.28,
-            height: 0.20,
-          ),
-        ],
-        barcodeValue: '84210945',
-      );
+      final parsed = SlabLabelParser.parseBlocks(const [
+        OcrTextBlock(
+          text: 'PSA',
+          left: 0.72,
+          top: 0.08,
+          width: 0.20,
+          height: 0.14,
+        ),
+        OcrTextBlock(
+          text: '2023 POKEMON PAL EN',
+          left: 0.05,
+          top: 0.10,
+          width: 0.56,
+          height: 0.14,
+        ),
+        OcrTextBlock(
+          text: 'BELLIBOLT EX',
+          left: 0.05,
+          top: 0.30,
+          width: 0.50,
+          height: 0.16,
+        ),
+        OcrTextBlock(
+          text: '#237',
+          left: 0.05,
+          top: 0.52,
+          width: 0.20,
+          height: 0.14,
+        ),
+        OcrTextBlock(
+          text: 'GEM MT 10',
+          left: 0.68,
+          top: 0.42,
+          width: 0.28,
+          height: 0.20,
+        ),
+      ], barcodeValue: '84210945');
       expect(parsed.grader, 'PSA');
       expect(parsed.collectorNumber?.formatted, '237');
       expect(parsed.setCode, 'PAL');
@@ -221,13 +231,17 @@ void main() {
       expect(match!.formatted, '108/195');
       expect(match.numerator, '108');
       expect(match.denominator, 195);
-    }, skip: 'Pending optional post-4B glued 6-digit split');
+      expect(match.repairs, contains('glued_six_digit_split'));
+    });
 
-    test('rejects glued 6-digit numbers without cue or out-of-range denominator', () {
-      expect(CollectorNumberParser.parse('108195'), isNull);
-      expect(CollectorNumberParser.parse('108090 *'), isNull);
-      expect(CollectorNumberParser.parse('400195 *'), isNull);
-    }, skip: 'Pending optional post-4B glued 6-digit split');
+    test(
+      'rejects glued 6-digit numbers without cue or out-of-range denominator',
+      () {
+        expect(CollectorNumberParser.parse('108195'), isNull);
+        expect(CollectorNumberParser.parse('108090 *'), isNull);
+        expect(CollectorNumberParser.parse('400195 *'), isNull);
+      },
+    );
   });
 
   group('Phase 4 Regression Corpus — TopStripParser & HpParser (4C)', () {
@@ -470,14 +484,15 @@ void main() {
 
       final oldExKnocked = TopStripParser.inferSuffixFromBottomTexts(
         'Mewtwo',
-        const ['When your Pokémon-EX is Knocked Out, opponent takes 2 Prize cards'],
+        const [
+          'When your Pokémon-EX is Knocked Out, opponent takes 2 Prize cards',
+        ],
       );
       expect(oldExKnocked?.name, 'Mewtwo-EX');
 
-      final vmax = TopStripParser.inferSuffixFromBottomTexts(
-        'Umbreon',
-        const ['VMAX rule: When your Pokémon VMAX is Knocked Out...'],
-      );
+      final vmax = TopStripParser.inferSuffixFromBottomTexts('Umbreon', const [
+        'VMAX rule: When your Pokémon VMAX is Knocked Out...',
+      ]);
       expect(vmax?.name, 'Umbreon VMAX');
 
       final vstar = TopStripParser.inferSuffixFromBottomTexts(
@@ -488,11 +503,15 @@ void main() {
 
       // Existing suffix must never be overwritten, and no rule text -> null.
       expect(
-        TopStripParser.inferSuffixFromBottomTexts('Skuntank V', const ['VMAX rule']),
+        TopStripParser.inferSuffixFromBottomTexts('Skuntank V', const [
+          'VMAX rule',
+        ]),
         isNull,
       );
       expect(
-        TopStripParser.inferSuffixFromBottomTexts('Skuntank', const ['0108 195 * yur oppan']),
+        TopStripParser.inferSuffixFromBottomTexts('Skuntank', const [
+          '0108 195 * yur oppan',
+        ]),
         isNull,
       );
     });
@@ -514,8 +533,20 @@ void main() {
       final withHpVision = _CorpusStubVision((callIdx, _) {
         if (callIdx == 0) {
           return const [
-            OcrTextBlock(text: 'Skuntank', left: 0.1, top: 0.2, width: 0.4, height: 0.4),
-            OcrTextBlock(text: '210', left: 0.76, top: 0.2, width: 0.18, height: 0.3),
+            OcrTextBlock(
+              text: 'Skuntank',
+              left: 0.1,
+              top: 0.2,
+              width: 0.4,
+              height: 0.4,
+            ),
+            OcrTextBlock(
+              text: '210',
+              left: 0.76,
+              top: 0.2,
+              width: 0.18,
+              height: 0.3,
+            ),
           ];
         }
         return const [
@@ -534,8 +565,14 @@ void main() {
         visionEngine: withHpVision,
       ).processCapturedPhoto(input);
 
-      expect(outcomeWithHp.extractedData.extracted.cardName.value, 'Skuntank V');
-      expect(outcomeWithHp.extractedData.extracted.cardName.source, 'rule_inferred');
+      expect(
+        outcomeWithHp.extractedData.extracted.cardName.value,
+        'Skuntank V',
+      );
+      expect(
+        outcomeWithHp.extractedData.extracted.cardName.source,
+        'rule_inferred',
+      );
       expect(outcomeWithHp.extractedData.extracted.setCode.value, 'PAL');
       expect(outcomeWithHp.extractedData.extracted.regulationMark.value, 'G');
       expect(
@@ -544,18 +581,34 @@ void main() {
       );
       expect(
         outcomeWithHp.debugMetrics.parserRepairs,
-        containsAll(['inferred_rule_suffix:V', 'inferred_reg_mark_g', 'set_code_en_suffix_strip']),
+        containsAll([
+          'inferred_rule_suffix:V',
+          'inferred_reg_mark_g',
+          'set_code_en_suffix_strip',
+        ]),
       );
 
       // Without HP parsed (not confirmed Pokémon), must NOT infer suffix.
       final noHpVision = _CorpusStubVision((callIdx, _) {
         if (callIdx == 0) {
           return const [
-            OcrTextBlock(text: 'Professor Research', left: 0.1, top: 0.2, width: 0.5, height: 0.4),
+            OcrTextBlock(
+              text: 'Professor Research',
+              left: 0.1,
+              top: 0.2,
+              width: 0.5,
+              height: 0.4,
+            ),
           ];
         }
         return const [
-          OcrTextBlock(text: 'F 108/195 * Vrule', left: 0.05, top: 0.2, width: 0.7, height: 0.4),
+          OcrTextBlock(
+            text: 'F 108/195 * Vrule',
+            left: 0.05,
+            top: 0.2,
+            width: 0.7,
+            height: 0.4,
+          ),
         ];
       });
 
@@ -564,7 +617,10 @@ void main() {
         visionEngine: noHpVision,
       ).processCapturedPhoto(input);
 
-      expect(outcomeNoHp.extractedData.extracted.cardName.value, 'Professor Research');
+      expect(
+        outcomeNoHp.extractedData.extracted.cardName.value,
+        'Professor Research',
+      );
       expect(outcomeNoHp.extractedData.extracted.cardName.source, 'ocr_raw');
     });
 
@@ -600,7 +656,7 @@ class _CorpusStubVision implements OnDeviceVisionEngine {
   _CorpusStubVision(this.onRecognize);
 
   final List<OcrTextBlock> Function(int callIndex, VisionImagePayload image)
-      onRecognize;
+  onRecognize;
   int _calls = 0;
 
   @override

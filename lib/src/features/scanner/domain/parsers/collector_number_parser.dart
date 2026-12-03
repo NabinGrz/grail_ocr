@@ -202,6 +202,11 @@ class CollectorNumberParser {
     caseSensitive: false,
   );
 
+  static final RegExp _gluedSixDigitPattern = RegExp(
+    r'(?<![A-Z0-9\-\+x×©\$\.])([0-9ODQIL|SBZG]{6})(?![A-Z0-9%/\-])',
+    caseSensitive: false,
+  );
+
   static final RegExp _slashlessBeforeRejectPattern = RegExp(
     r'(?:[-+x×©$]|(?:\b(?:HP|LV\.?|DMG|DAMAGE|TURN|ROUND|YEAR)))$',
     caseSensitive: false,
@@ -627,6 +632,53 @@ class CollectorNumberParser {
         ];
         return CollectorNumberMatch(
           rawText: match.group(0)!,
+          formatted: '$numDigits/$denDigits',
+          numerator: normalizeNumber(numDigits),
+          denominator: den,
+          regulationMarkHint: effectiveFusedReg,
+          repairs: List<String>.unmodifiable(repairs),
+        );
+      }
+
+      // 6b. Cue-guarded glued 6-digit split (`108195 * Vrule` -> `108/195`).
+      for (final gluedMatch in _gluedSixDigitPattern.allMatches(slashlessLine)) {
+        final before = slashlessLine.substring(0, gluedMatch.start).trimRight();
+        final after = slashlessLine.substring(gluedMatch.end).trimLeft();
+        if (_slashlessBeforeRejectPattern.hasMatch(before) ||
+            _slashlessAfterRejectPattern.hasMatch(after)) {
+          continue;
+        }
+        final raw6 = gluedMatch.group(1)!;
+        if (RegExp(r'\d').allMatches(raw6).length < 4) {
+          continue;
+        }
+        final digits6 = fixOcrDigits(raw6);
+        if (digits6.length != 6) {
+          continue;
+        }
+        final numDigits = digits6.substring(0, 3);
+        final denDigits = digits6.substring(3, 6);
+        if (denDigits.startsWith('0')) {
+          continue;
+        }
+        final den = int.tryParse(denDigits);
+        final numVal = int.tryParse(numDigits);
+        if (den == null ||
+            den < 100 ||
+            den > 450 ||
+            numVal == null ||
+            numVal < 1 ||
+            numVal > den + 100) {
+          continue;
+        }
+
+        final repairs = <String>[
+          if (effectiveFusedReg != null) 'fused_reg_mark',
+          'glued_six_digit_split',
+          if (_hadOcrDigitConfusion(raw6)) 'ocr_digit_repair',
+        ];
+        return CollectorNumberMatch(
+          rawText: gluedMatch.group(0)!,
           formatted: '$numDigits/$denDigits',
           numerator: normalizeNumber(numDigits),
           denominator: den,
